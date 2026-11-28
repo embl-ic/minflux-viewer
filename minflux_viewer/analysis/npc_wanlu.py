@@ -10,7 +10,7 @@ detection: trace centroids → density gate → **Laplacian-of-Gaussian blob gat
 the unit scale → single-linkage clustering.
 
 The former Wanlu two-ring **detection** and **averaging** pipeline was removed;
-the unbiased :mod:`minflux_viewer.analysis.npc_geomfit` model fitter supersedes
+the parametric :mod:`minflux_viewer.analysis.npc_geomfit` model fitter supersedes
 it and reuses :func:`estimate_trace_size` / :func:`locate_unit_clusters` here to
 seed its fits from LoG sub-units. Pure NumPy/SciPy — Qt-free and unit-tested.
 """

@@ -450,11 +450,13 @@ Particle averaging (template-free / template / NPC model fit) of collected parti
 
 | Parameter | Default | Unit | Meaning |
 |---|---|---|---|
-| `method` | free |  | free \| template \| geomfit |
+| `method` | free |  | free \| template \| npc_free (NPC-assisted, 8-fold reference) \| geomfit |
 | `box_nm` | 150.0 | nm | average box |
 | `pixel_nm` | 3.0 | nm | alignment pixel |
 | `n_angles` | 36 |  | rotation search steps |
-| `correct_tilt` | False |  | PCA axial-tilt correction |
+| `correct_tilt` | False |  | axial-tilt correction |
+| `tilt_axis` | plane |  | plane (PCA normal) \| ring (NPC double-ring axis + midplane) |
+| `max_shift_nm` | 20.0 | nm | max shift from the ring centre (ring axis only; 0 = no limit) |
 
 Inputs: collected particles.
 

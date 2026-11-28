@@ -9,14 +9,28 @@ super-particle. Two modes:
 
 * **template-provided** — align every particle (2-D rigid: rotation + shift in
   XY) to a supplied geometry template image;
-* **template-free** — seed a reference from one particle, then iterate
-  *align-all → rebuild reference as the mean → repeat*, the classic reference-free
-  2-D alignment.
+* **template-free** — start from the rotational average of all particles, then
+  iterate *align-all → rebuild the reference from the aligned images, one weight
+  per particle → repeat* (see :func:`average_template_free`); optionally with an
+  n-fold symmetric reference (the NPC-assisted mode).
 
 Alignment is done on the **XY projection** (image cross-correlation: brute-force
-rotation search + FFT translation). **Z is aligned translationally only** — each
-particle's Z is centred on its own Z centroid — so the pooled cloud is 3-D-ready
-while the fit stays 2-D.
+rotation search + FFT translation). The correlation is **finite-field**
+(:class:`_Field`): the score of a shift is the overlap the same shift produces
+when applied to the points, nothing wraps around the image edge, and a shift
+can be limited to a disc (``max_shift_nm``). One pixel grid
+(:func:`image_grid`) serves rendering, templates and reported shifts. With the
+NPC double-ring preparation, :func:`npc_quality` keeps clear non-pores and
+failed axes out of the average (generic averaging has no NPC criteria).
+**Z is aligned translationally only**: each
+particle's Z is centred on its own Z centroid, so the pooled cloud is 3-D-ready
+while the registration stays 2-D. With ``correct_tilt`` each particle is first
+untilted. ``tilt_axis="plane"`` uses the plane normal (PCA), right for flat
+particles. ``tilt_axis="ring"`` uses the double-ring axis of
+:func:`ring_axis.fit_double_ring` and centres on the ring centre and
+**midplane** instead of the centroid. For two rings further apart than
+``√2·radius`` the PCA normal lies in the ring plane, and a centroid sits nearer
+the ring with more labelled sites.
 
 Conventions
 -----------
@@ -30,12 +44,25 @@ Pure NumPy/SciPy — Qt-free and unit-testable. Distances are in nm.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 import numpy as np
 
 from ..core.execution import acquire_cpu_threads
 from .geometry import rotation_a_to_b
+from .ring_axis import fit_double_ring, untilt_matrix
 
+#: Revision of each method's numerical behaviour, recorded with every run so a
+#: result can be matched to the code that produced it. Bumped by every change
+#: that alters what a method computes.
+ALGORITHM_REVISION = {"free": 2, "template": 2, "geomfit": 2, "npc_free": 1}
+#: The modules whose source the run record hashes (all in this package).
+_HASHED_MODULES = ("particle_average", "npc_geomfit", "ring_axis", "particle_overlap",
+                   "particle_stats")
+
+#: Axial-tilt estimators for ``correct_tilt``: the plane normal (PCA) of a flat
+#: particle, or the axis + midplane of a double ring (NPC).
+TILT_AXES = ("plane", "ring")
 DEFAULT_BOX_NM = 150.0
 DEFAULT_PIXEL_NM = 3.0
 DEFAULT_N_ANGLES = 36
@@ -44,6 +71,73 @@ DEFAULT_N_ITERS = 30
 #: alignment score (the objective) between iterations falls below this (like
 #: scikit-learn ``GaussianMixture(tol=...)``). ``n_iter`` is then only a safety cap.
 DEFAULT_CONV_TOL = 1e-4
+
+
+def json_ready(x):
+    """JSON-ready copy of *x* (numpy scalars/arrays → Python; NaN/inf → None)."""
+    if isinstance(x, dict):
+        return {str(k): json_ready(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [json_ready(v) for v in x]
+    if isinstance(x, np.ndarray):
+        return json_ready(x.tolist())
+    if isinstance(x, np.generic):
+        x = x.item()
+    if isinstance(x, float) and not np.isfinite(x):
+        return None
+    return x
+
+
+def run_provenance(method: str, settings: dict, sources: list) -> dict:
+    """What produced an averaging run, recorded with its result.
+
+    * the application version, whether it runs frozen, and the Python, NumPy
+      and SciPy versions;
+    * :data:`ALGORITHM_REVISION` of *method*;
+    * the SHA-256 of the averaging modules as loaded (``"unavailable"`` when
+      their source is not readable, e.g. in a frozen build): a run from a
+      modified source tree is recognisable without asking Git;
+    * every *settings* value passed to the averager;
+    * *sources*: one dict per particle (source dataset, ROI, point count,
+      re-zero offset, source identity).
+    """
+    import datetime
+    import hashlib
+    import platform
+    import sys
+
+    import scipy
+
+    from .. import __version__
+
+    # By file, beside this one: importing them here would close import cycles
+    # (particle_stats renders with this module).
+    here = Path(str(__file__))
+    modules = {}
+    for name in _HASHED_MODULES:
+        try:
+            modules[name] = hashlib.sha256(here.with_name(f"{name}.py").read_bytes()).hexdigest()
+        except (OSError, TypeError):
+            modules[name] = "unavailable"
+    return json_ready({
+        "method": method, "algorithm_revision": ALGORITHM_REVISION.get(method),
+        "app_version": __version__, "frozen": bool(getattr(sys, "frozen", False)),
+        "python": platform.python_version(), "numpy": np.__version__,
+        "scipy": scipy.__version__, "module_sha256": modules,
+        "settings": dict(settings), "n_particles": len(sources), "particles": list(sources),
+        "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    })
+
+
+def _exclusions(exclude, n: int) -> dict:
+    """Validated ``{index: reason}`` of particles kept out of an average."""
+    out: dict = {}
+    for k, reason in (exclude or {}).items():
+        i = int(k)
+        if not 0 <= i < n:
+            raise ValueError(f"excluded particle index {i} out of range (0..{n - 1})")
+        out[i] = str(reason) or "excluded"
+    return out
 
 
 def _wanted_workers(n_workers, n_tasks: int) -> int:
@@ -98,17 +192,43 @@ def flatten_tilt(points):
     return out, tilt
 
 
-def _particle_prep(points, correct_tilt: bool):
-    """Center (+ optionally PCA-untilt) one particle **and** return the 4×4 matrix
+def _check_tilt_axis(tilt_axis: str) -> None:
+    if tilt_axis not in TILT_AXES:
+        raise ValueError(f"tilt_axis must be one of {TILT_AXES}, not {tilt_axis!r}")
+
+
+def _particle_prep(points, correct_tilt: bool, tilt_axis: str = "plane",
+                   ring_options: dict | None = None):
+    """Center (+ optionally untilt) one particle **and** return the 4×4 matrix
     that maps its original (re-zeroed) XYZ into the prepared frame.
 
+    ``tilt_axis="ring"`` untilts about the fitted double-ring axis and centres on
+    the ring centre + midplane (``ring_options`` go to
+    :func:`ring_axis.fit_double_ring`). A particle the ring fit cannot handle
+    (too few points) is only centred, and its tilt is reported as NaN.
+
     The matrix lets the *same* preparation be replayed on another channel's
-    localizations (multi-channel averaging)."""
+    localizations (multi-channel averaging).
+
+    Returns ``(points, tilt, matrix, ring)``: *ring* is the double-ring fit's
+    outcome (``ok``, ``reason``, ``radius``, ``inter``, ``tilt_deg``, ``n``) when
+    the ring axis was asked for, else None."""
     p = np.asarray(points, float)
     M = np.eye(4)
     work = p.copy()
     tilt = 0.0
-    if correct_tilt and work.ndim == 2 and work.shape[1] >= 3 and work.shape[0] >= 3:
+    ring = None
+    is_3d = work.ndim == 2 and work.shape[1] >= 3 and work.shape[0] >= 3
+    if correct_tilt and tilt_axis == "ring":
+        fit: dict = (fit_double_ring(work[:, :3], **(ring_options or {})) if is_3d
+                     else {"ok": False, "reason": "needs 3-D points", "n": int(work.shape[0])})
+        ring = {k: fit.get(k) for k in ("ok", "reason", "radius", "inter", "tilt_deg", "n")}
+        if fit.get("ok"):
+            M = untilt_matrix(fit)
+            work[:, :3] = apply_particle_transform(work[:, :3], M)
+            return work, float(fit["tilt_deg"]), M, ring
+        tilt = float("nan")                         # not estimated: centred only
+    elif correct_tilt and is_3d:
         normal, tilt = estimate_tilt_normal(work)
         if tilt >= 1e-9:
             R = rotation_a_to_b(normal, [0.0, 0.0, 1.0])
@@ -130,7 +250,7 @@ def _particle_prep(points, correct_tilt: bool):
     work[:, 1] -= c[1]
     if work.shape[1] > 2:
         work[:, 2] -= c[2]
-    return work, tilt, M
+    return work, tilt, M, ring
 
 
 def _matrix_2d(theta_deg: float, dx_nm: float, dy_nm: float) -> np.ndarray:
@@ -193,35 +313,116 @@ def collapse_traces(points, tid) -> np.ndarray:
     return sums / counts[:, None]
 
 
-def _prepare_particles(particles, correct_tilt: bool):
-    """Center (+ optionally PCA-untilt) each particle. Returns
-    ``(centered, tilts, prep_matrices)``; ``prep_matrices[i]`` maps the original
-    re-zeroed particle into the prepared frame (for multi-channel replay)."""
-    prepared, tilts, mats = [], [], []
+def _prepare_particles(particles, correct_tilt: bool, tilt_axis: str = "plane",
+                       ring_options: dict | None = None):
+    """Center (+ optionally untilt) each particle. Returns
+    ``(centered, tilts, prep_matrices, rings)``; ``prep_matrices[i]`` maps the
+    original re-zeroed particle into the prepared frame (for multi-channel
+    replay); ``rings[i]`` is the double-ring fit's outcome (None without it)."""
+    _check_tilt_axis(tilt_axis)
+    prepared, tilts, mats, rings = [], [], [], []
     for p in particles:
-        work, t, M = _particle_prep(p, correct_tilt)
+        work, t, M, ring = _particle_prep(p, correct_tilt, tilt_axis, ring_options)
         prepared.append(work)
         mats.append(M)
         tilts.append(t)                 # per-particle (0.0 when not correcting)
-    return prepared, tilts, mats
+        rings.append(ring)
+    return prepared, tilts, mats, rings
 
 
-def image_particle_table(transforms, particles_c, tilts) -> list[dict]:
+#: NPC-mode quality check (ring preparation only). A ring radius outside this
+#: range is not a nuclear pore: on the 3-D test acquisitions the ring fits of
+#: real pores spanned 30.5-73.2 nm and a compact non-pore cluster gave 7.2 nm.
+QC_RING_RADIUS_NM = (20.0, 90.0)
+#: Fewer points than this is flagged (sparse), not excluded: the model fit needs
+#: 16 (two per corner), an image alignment can still use fewer.
+QC_SPARSE_POINTS = 16
+
+
+def npc_quality(particles_c, rings, ring_options: dict | None = None):
+    """NPC-mode verdicts from the double-ring preparation.
+
+    Returns ``(exclude, flags)``: ``exclude`` maps an index to the reason it is
+    kept out of the default average -- the ring axis could not be found, or the
+    ring radius is not a pore's (:data:`QC_RING_RADIUS_NM`); ``flags[i]`` lists
+    what is only reported: sparse, separation at the asserted floor (a single
+    ring fits about as well), tilt at the cap. Only call it when the ring
+    preparation was used; generic averaging has no NPC criteria."""
+    opts = ring_options or {}
+    floor = float(opts.get("inter_min_nm", 0.0))
+    cap = float(opts.get("tilt_max_deg", 30.0))
+    exclude: dict = {}
+    flags: list = []
+    for i, (p, ring) in enumerate(zip(particles_c, rings)):
+        f = []
+        n = int(np.asarray(p).shape[0])
+        if n < QC_SPARSE_POINTS:
+            f.append(f"sparse ({n} points)")
+        if ring is None or not ring.get("ok"):
+            why = (ring or {}).get("reason") or "no ring fit"
+            exclude[i] = f"ring axis not found ({why})"
+        else:
+            r = float(ring.get("radius", float("nan")))
+            lo, hi = QC_RING_RADIUS_NM
+            if not np.isfinite(r) or r < lo:
+                exclude[i] = f"compact: ring radius {r:.1f} nm < {lo:g} nm (not a pore)"
+            elif r > hi:
+                exclude[i] = f"oversized: ring radius {r:.1f} nm > {hi:g} nm (not a pore)"
+            if floor > 0 and float(ring.get("inter", np.inf)) <= floor + 0.5:
+                f.append("separation at floor")
+            if cap > 0 and float(ring.get("tilt_deg", 0.0)) >= 0.99 * cap:
+                f.append("tilt at cap")
+        flags.append(f)
+    return exclude, flags
+
+
+def _mean_tilt(tilts) -> float:
+    """Mean of the estimated tilts (NaN = not estimated is left out)."""
+    t = np.asarray(tilts, float)
+    t = t[np.isfinite(t)]
+    return float(t.mean()) if t.size else 0.0
+
+
+def image_particle_table(transforms, particles_c, tilts, exclude=None, infos=None,
+                         rings=None, flags=None) -> list[dict]:
     """Per-particle alignment metrics for the image fitters (one row/particle).
 
     Columns mirror the NPC two-ring table's role: the fitted 2-D rigid transform
-    (``angle``/``dx``/``dy``), per-particle PCA ``tilt`` (0 when not corrected),
-    ``n_locs``, and the cross-correlation ``score`` (higher = better match to the
-    reference/template). Image fitters pool every particle, so ``accepted`` is
-    always True (kept for a uniform table across methods)."""
+    (``angle``/``dx``/``dy``, ``shift_nm``; ``at_limit`` when the shift lies on
+    the edge of the searched range), per-particle ``tilt`` (0 when not
+    corrected), ``n_locs``, and the cross-correlation ``score`` (higher = better
+    match to the reference/template). With the ring preparation: ``ring_radius``
+    and ``ring_sep``. ``accepted`` is False and ``qc`` holds the reason for a
+    particle in *exclude* (``{index: reason}``); it was aligned for inspection
+    but neither shaped the reference nor entered the average. A particle with no
+    usable point (none finite, or none inside the alignment field) has
+    ``candidate_valid`` False (it cannot be accepted by hand) and no alignment
+    (NaN angle, shift and score). ``aligned`` is False on a row that has no
+    alignment at all -- that, or no reference could be learned; ``flags`` are
+    reported only."""
+    excl = exclude or {}
     rows = []
     for i, t in enumerate(transforms):
         theta, dx, dy, score = t
         n = int(np.asarray(particles_c[i]).shape[0]) if i < len(particles_c) else 0
-        rows.append({"particle": i + 1, "n_locs": n, "angle": float(theta),
-                     "dx": float(dx), "dy": float(dy),
-                     "tilt": float(tilts[i]) if i < len(tilts) else 0.0,
-                     "score": float(score), "accepted": True})
+        info = (infos or [None] * len(transforms))[i] or {}
+        ring = (rings or [None] * len(transforms))[i] or {}
+        row = {"particle": i + 1, "n_locs": n, "angle": float(theta),
+               "dx": float(dx), "dy": float(dy), "shift_nm": float(np.hypot(dx, dy)),
+               "at_limit": "yes" if info.get("at_limit") else "",
+               "tilt": float(tilts[i]) if i < len(tilts) else 0.0,
+               "ring_radius": float(ring["radius"]) if ring.get("radius") is not None
+               else float("nan"),
+               "ring_sep": float(ring["inter"]) if ring.get("inter") is not None
+               else float("nan"),
+               "score": float(score), "accepted": i not in excl,
+               "qc": excl.get(i, ""),
+               "flags": ", ".join((flags or [[]] * len(transforms))[i])}
+        if infos is not None and not info.get("usable", True):
+            row["candidate_valid"] = False
+        if info.get("aligned") is False:
+            row["aligned"] = False
+        rows.append(row)
     return rows
 
 
@@ -276,11 +477,29 @@ def transform_points(points, theta_deg: float, dx_nm: float = 0.0, dy_nm: float 
     return pts
 
 
+def image_grid(box_nm: float, pixel_nm: float) -> tuple[int, float]:
+    """The alignment's one pixel grid: ``n`` pixels across the box and the pixel
+    size actually used, ``box_nm / n`` -- equal to *pixel_nm* when the box is a
+    whole number of pixels, otherwise the nearest size that is. Rendering,
+    templates, blur widths and reported shifts all use it, so a lag of *k*
+    pixels is reported as exactly ``k * box_nm / n`` nm."""
+    n = max(int(round(box_nm / max(pixel_nm, 1e-6))), 8)
+    return n, float(box_nm) / n
+
+
+def _blur(img, sigma_px, axes_sigma=None):
+    """Gaussian blur with zero outside the image (no reflection at its edges)."""
+    from scipy.ndimage import gaussian_filter
+    return gaussian_filter(img, axes_sigma if axes_sigma is not None else sigma_px,
+                           mode="constant")
+
+
 def render_points(points_xy, box_nm: float, pixel_nm: float,
                   sigma_nm: float | None = None) -> np.ndarray:
-    """Render centred XY points into a square ``box_nm`` image at ``pixel_nm``
-    (Gaussian-blurred histogram). Returns an ``[x_bin, y_bin]`` array."""
-    n = max(int(round(box_nm / max(pixel_nm, 1e-6))), 8)
+    """Render centred XY points into a square ``box_nm`` image on
+    :func:`image_grid` (Gaussian-blurred histogram). Returns an ``[x_bin, y_bin]``
+    array."""
+    n, px = image_grid(box_nm, pixel_nm)
     half = box_nm / 2.0
     edges = np.linspace(-half, half, n + 1)
     pts = np.asarray(points_xy, dtype=float)
@@ -288,173 +507,226 @@ def render_points(points_xy, box_nm: float, pixel_nm: float,
         return np.zeros((n, n))
     H, _, _ = np.histogram2d(pts[:, 0], pts[:, 1], bins=[edges, edges])
     if sigma_nm:
-        from scipy.ndimage import gaussian_filter
-        H = gaussian_filter(H, max(sigma_nm / pixel_nm, 0.5))
+        H = _blur(H, max(sigma_nm / px, 0.5))
     return H
 
 
 def geometry_template_image(kind: str, params: dict, box_nm: float,
                             pixel_nm: float, sigma_nm: float | None = None) -> np.ndarray:
-    """A geometry template rendered to a box-sized image.
+    """A geometry template rendered to a box-sized image on :func:`image_grid`.
 
     ``kind`` ∈ {``ring``, ``disk``, ``gaussian``, ``npc``}. ``npc`` is a **ring of
     N Gaussian corner blobs** (``symmetry``-fold, default 8) — it breaks the plain
     ring's continuous rotational symmetry down to Cn, so template alignment can
     **phase-lock** each particle to the nearest corner and the average shows the N
     discrete NPC sub-units instead of a smeared ring."""
-    n = max(int(round(box_nm / max(pixel_nm, 1e-6))), 8)
+    n, px = image_grid(box_nm, pixel_nm)
     half = box_nm / 2.0
-    c = np.linspace(-half + pixel_nm / 2, half - pixel_nm / 2, n)
+    c = (np.arange(n) + 0.5) * px - half                 # pixel centres of the grid
     xx, yy = np.meshgrid(c, c, indexing="ij")
     r = np.hypot(xx, yy)
     if kind == "ring":
         r0 = float(params.get("diameter_nm", 100.0)) / 2.0
-        rim = max(float(params.get("rim_nm", 20.0)), pixel_nm)
+        rim = max(float(params.get("rim_nm", 20.0)), px)
         img = np.exp(-((r - r0) ** 2) / (2.0 * rim ** 2))
     elif kind == "disk":
         r0 = float(params.get("diameter_nm", 80.0)) / 2.0
-        edge = max(float(params.get("edge_nm", pixel_nm)), pixel_nm)
+        edge = max(float(params.get("edge_nm", px)), px)
         img = 0.5 * (1.0 - np.tanh((r - r0) / edge))
     elif kind == "npc":                                  # ring of N corner blobs
         r0 = float(params.get("diameter_nm", 100.0)) / 2.0
         fold = max(int(round(float(params.get("symmetry", 8)))), 1)
-        corner = max(float(params.get("corner_nm", 12.0)), pixel_nm)
+        corner = max(float(params.get("corner_nm", 12.0)), px)
         img = np.zeros_like(r)
         for k in range(fold):
             ang = 2.0 * np.pi * k / fold
             cx0, cy0 = r0 * np.cos(ang), r0 * np.sin(ang)
             img = img + np.exp(-((xx - cx0) ** 2 + (yy - cy0) ** 2) / (2.0 * corner ** 2))
     else:  # gaussian
-        fwhm = max(float(params.get("fwhm_nm", 40.0)), pixel_nm)
+        fwhm = max(float(params.get("fwhm_nm", 40.0)), px)
         sigma = fwhm / 2.3548200450309493
         img = np.exp(-(r ** 2) / (2.0 * sigma ** 2))
     if sigma_nm:
-        from scipy.ndimage import gaussian_filter
-        img = gaussian_filter(img, max(sigma_nm / pixel_nm, 0.5))
+        img = _blur(img, max(sigma_nm / px, 0.5))
     return img
+
+
+def template_rotation_period(kind: str, params: dict) -> float:
+    """Rotations (deg) after which a geometry template repeats: ``360/fold`` for
+    the ``npc`` corner ring, else 360 (the ring/disk/Gaussian are searched over
+    the full circle, as before). Searching one period gives the same number of
+    angle steps a fold-times finer phase."""
+    if kind == "npc":
+        return 360.0 / max(int(round(float(params.get("symmetry", 8)))), 1)
+    return 360.0
 
 
 # --------------------------------------------------------------------------- #
 # Alignment
 # --------------------------------------------------------------------------- #
-def _xcorr_shift_pre(source: np.ndarray, template_f: np.ndarray,
-                     template_norm: float, shape):
-    """Like :func:`_xcorr_shift` but with the template's ``rfft2`` and Frobenius
-    norm **precomputed** — the template is constant across every particle and angle
-    within one alignment pass, so its FFT/norm are computed once (not per angle)."""
-    g = np.fft.rfft2(source)
-    cc = np.fft.irfft2(template_f * np.conj(g), s=shape)
-    peak = np.array(np.unravel_index(int(np.argmax(cc)), cc.shape), dtype=float)
-    for i in range(peak.size):                       # wrap to [-N/2, N/2)
-        if peak[i] > shape[i] / 2:
-            peak[i] -= shape[i]
-    denom = float(np.linalg.norm(source) * template_norm) or 1.0
-    return peak, float(cc.max() / denom)
+class _Field:
+    """The finite field one alignment pass scores in.
+
+    The box (``n`` pixels of :func:`image_grid`) sits in a canvas with a margin
+    of ``m = ceil(n/2)`` pixels on every side; the template is zero outside the
+    box. A particle is rendered on the whole canvas -- every point within the
+    canvas' inscribed disc (radius ``half + m·px``; a disc, so what is counted
+    does not depend on the rotation) -- and the FFT is at least the canvas wide.
+    For a lag of at most ``m`` pixels per axis every template pixel then reads a
+    canvas pixel, so nothing wraps: the score is exactly the overlap of the
+    template with the particle *moved by that lag*, the same motion that is then
+    applied to its points. (The former unpadded circular correlation let signal
+    leaving one edge score at the opposite edge, which the applied translation
+    does not do.) Lags may be restricted further to a disc of ``max_shift_nm``.
+    """
+
+    def __init__(self, box_nm, pixel_nm, sigma_nm, max_shift_nm=None):
+        from scipy.fft import next_fast_len
+
+        self.n, self.px = image_grid(box_nm, pixel_nm)
+        self.half = box_nm / 2.0
+        self.m = (self.n + 1) // 2
+        self.width = self.n + 2 * self.m                    # canvas, pixels
+        self.fft = next_fast_len(self.width, real=True)
+        self.reach = self.half + self.m * self.px            # inscribed disc radius, nm
+        self.sigma_px = max(sigma_nm / self.px, 0.5) if sigma_nm else 0.0
+        self.edges = np.linspace(-self.reach, self.reach, self.width + 1)
+        self.max_shift_nm = None if max_shift_nm is None else float(max_shift_nm)
+        k = np.arange(self.fft)
+        k = np.where(k < self.fft / 2, k, k - self.fft)       # signed lag of each FFT index
+        kx, ky = np.meshgrid(k, k, indexing="ij")
+        allowed = (np.abs(kx) <= self.m) & (np.abs(ky) <= self.m)
+        if self.max_shift_nm is not None:
+            allowed &= np.hypot(kx, ky) * self.px <= self.max_shift_nm + 1e-9
+        self.allowed = allowed
+        self.kx, self.ky = kx, ky
+
+    def template(self, img: np.ndarray):
+        """FFT and norm of a box image embedded in the canvas."""
+        img = np.asarray(img, float)
+        if img.shape != (self.n, self.n):
+            raise ValueError(f"template is {img.shape}, the grid is {self.n}×{self.n}")
+        canvas = np.zeros((self.width, self.width))
+        canvas[self.m:self.m + self.n, self.m:self.m + self.n] = img
+        return (np.fft.rfft2(canvas, s=(self.fft, self.fft)),
+                float(np.linalg.norm(img)))
+
+    def at_limit(self, kx: int, ky: int) -> bool:
+        """The lag lies on the edge of what was searched (window or field)."""
+        if max(abs(kx), abs(ky)) >= self.m:
+            return True
+        return (self.max_shift_nm is not None
+                and float(np.hypot(kx, ky)) * self.px > self.max_shift_nm - self.px)
+
+    def crop(self, canvas: np.ndarray, kx: int, ky: int) -> np.ndarray:
+        """The box view of a canvas image moved by (kx, ky) pixels."""
+        x0, y0 = self.m - kx, self.m - ky
+        return canvas[x0:x0 + self.n, y0:y0 + self.n]
 
 
-def _xcorr_shift(source: np.ndarray, template: np.ndarray):
-    """Pixel shift to apply to *source* (its points translated by +shift) so it
-    best matches *template*, plus a normalised correlation score."""
-    return _xcorr_shift_pre(source, np.fft.rfft2(template),
-                            float(np.linalg.norm(template)), source.shape)
+def _render_canvas(pts, field: _Field, angles) -> np.ndarray:
+    """``(A, W, W)``: the particle rotated by each angle (point space), counted
+    on the canvas and blurred -- the images the alignment scores."""
+    th = np.deg2rad(np.asarray(angles, float))
+    cos, sin = np.cos(th)[:, None], np.sin(th)[:, None]        # (A, 1)
+    x, y = pts[:, 0][None, :], pts[:, 1][None, :]              # (1, M)
+    xr = cos * x - sin * y                                     # (A, M)
+    yr = sin * x + cos * y
+    A = th.size
+    a_idx = np.repeat(np.arange(A), pts.shape[0])
+    H, _ = np.histogramdd(np.column_stack([a_idx, xr.ravel(), yr.ravel()]),
+                          bins=[np.arange(A + 1) - 0.5, field.edges, field.edges])
+    if field.sigma_px:
+        H = _blur(H, None, axes_sigma=(0.0, field.sigma_px, field.sigma_px))
+    return H
 
 
-def _align_one(pts, template_f, template_norm, shape, box_nm, pixel_nm, angles, sigma_nm):
-    """Core rotation search for one particle against a precomputed template FFT.
-    Returns ``(theta_deg, dx_nm, dy_nm, score)``.
+def _correlate(H: np.ndarray, template_f, field: _Field) -> np.ndarray:
+    """``(A, F, F)`` overlap of the template with each canvas image moved by each
+    lag (index ``lag mod F``); lags outside the searched range are ``-inf``.
+    At an allowed lag k this equals ``sum(template * field.crop(H, *k))``."""
+    g = np.fft.rfft2(H, s=(field.fft, field.fft), axes=(-2, -1))
+    cc = np.fft.irfft2(template_f[None] * np.conj(g), s=(field.fft, field.fft), axes=(-2, -1))
+    cc[:, ~field.allowed] = -np.inf
+    return cc
 
-    **Batched over all angles**: instead of a Python loop that renders + FFTs one
-    rotation at a time (tens of thousands of tiny numpy calls with dominant Python
-    overhead), all ``A`` rotations are rendered in a single ``histogramdd`` + one
-    ``gaussian_filter`` + one batched ``rfft2``/``irfft2`` over the angle-stack. Same
-    result as the per-angle search (points are still rotated in point space), an
-    order of magnitude less overhead. Falls back to the per-angle loop only for the
-    degenerate empty particle."""
+
+def _align_one(pts, template_f, template_norm, field: _Field, angles, want_image=False):
+    """Rotation search for one particle against a precomputed canvas template.
+
+    Returns ``((theta_deg, dx_nm, dy_nm, score), info)``; *info* holds the lag in
+    pixels, ``at_limit``, the norm of the particle's canvas image and, with
+    *want_image*, its box view at the chosen transform (exactly what was scored).
+
+    **Batched over all angles**: all ``A`` rotations are rendered in one
+    ``histogramdd`` + one blur + one batched ``rfft2``/``irfft2`` over the angle
+    stack (points are rotated in point space)."""
     pts = np.asarray(pts, dtype=float)
     angles = np.asarray(angles, dtype=float)
     A = int(angles.size)
-    n = int(shape[0])
-    if pts.shape[0] == 0 or A == 0:
-        return (float(angles[0]) if A else 0.0, 0.0, 0.0, 0.0)
-    half = box_nm / 2.0
-    edges = np.linspace(-half, half, n + 1)
-    th = np.deg2rad(angles)
-    cos, sin = np.cos(th)[:, None], np.sin(th)[:, None]        # (A, 1)
-    x, y = pts[:, 0][None, :], pts[:, 1][None, :]              # (1, M)
-    xr = cos * x - sin * y                                     # (A, M) rotated in point space
-    yr = sin * x + cos * y
-    # One (A, n, n) histogram stack (angle axis + the two spatial axes).
-    a_idx = np.repeat(np.arange(A), pts.shape[0])
-    H, _ = np.histogramdd(
-        np.column_stack([a_idx, xr.ravel(), yr.ravel()]),
-        bins=[np.arange(A + 1) - 0.5, edges, edges])          # (A, n, n)
-    if sigma_nm:
-        from scipy.ndimage import gaussian_filter
-        s = max(sigma_nm / pixel_nm, 0.5)
-        H = gaussian_filter(H, sigma=(0.0, s, s))             # blur only the spatial axes
-    g = np.fft.rfft2(H, axes=(-2, -1))                        # batched source FFTs
-    cc = np.fft.irfft2(template_f[None] * np.conj(g), s=shape, axes=(-2, -1))  # (A, n, n)
+    empty = {"lag": (0, 0), "at_limit": False, "norm": 0.0, "image": None, "usable": False}
+    if pts.ndim != 2 or A == 0:
+        return (float(angles[0]) if A else 0.0, 0.0, 0.0, 0.0), empty
+    pts = pts[np.all(np.isfinite(pts[:, :2]), axis=1)] if pts.shape[0] else pts
+    pts = pts[np.hypot(pts[:, 0], pts[:, 1]) <= field.reach] if pts.shape[0] else pts
+    if pts.shape[0] == 0:
+        return (float(angles[0]), 0.0, 0.0, 0.0), empty
+    H = _render_canvas(pts, field, angles)
+    cc = _correlate(H, template_f, field)
     flat = cc.reshape(A, -1)
     peak_lin = np.argmax(flat, axis=1)                        # first max per angle (C-order)
     peak_val = flat[np.arange(A), peak_lin]
-    src_norm = np.sqrt(np.einsum("aij,aij->a", H, H))         # ‖source‖ per angle
+    src_norm = np.sqrt(np.einsum("aij,aij->a", H, H))         # ‖particle on the canvas‖
     denom = src_norm * template_norm
     denom[denom == 0.0] = 1.0
     scores = peak_val / denom
-    best_a = int(np.argmax(scores))                          # first angle achieving the max
-    py, px = np.unravel_index(int(peak_lin[best_a]), shape)
-    py = py - n if py > n / 2 else py                        # wrap shift to [-n/2, n/2)
-    px = px - n if px > n / 2 else px
-    return (float(angles[best_a]), float(py * pixel_nm), float(px * pixel_nm),
-            float(scores[best_a]))
+    best = int(np.argmax(scores))                             # first angle achieving the max
+    ix, iy = np.unravel_index(int(peak_lin[best]), (field.fft, field.fft))
+    kx, ky = int(field.kx[ix, iy]), int(field.ky[ix, iy])
+    info = {"lag": (kx, ky), "at_limit": field.at_limit(kx, ky),
+            "norm": float(src_norm[best]), "usable": True,
+            "image": field.crop(H[best], kx, ky).copy() if want_image else None}
+    return ((float(angles[best]), float(kx * field.px), float(ky * field.px),
+             float(scores[best])), info)
 
 
 def align_particle(points_xy, template_img, *, box_nm: float, pixel_nm: float,
-                   angles, sigma_nm: float | None = None):
-    """Best 2-D rigid transform aligning a particle's XY to ``template_img``.
+                   angles, sigma_nm: float | None = None, max_shift_nm=None):
+    """Best 2-D rigid transform aligning a particle's XY to ``template_img`` (a
+    box image on :func:`image_grid`).
 
     Rotation is searched over ``angles`` (degrees) in point space; translation
-    comes from the image cross-correlation at each angle. Returns
-    ``(theta_deg, dx_nm, dy_nm, score)``."""
-    template_f = np.fft.rfft2(template_img)
-    template_norm = float(np.linalg.norm(template_img))
-    return _align_one(np.asarray(points_xy, dtype=float), template_f, template_norm,
-                      template_img.shape, box_nm, pixel_nm, angles, sigma_nm)
+    comes from the finite-field cross-correlation at each angle (see
+    :class:`_Field`). Returns ``(theta_deg, dx_nm, dy_nm, score)``."""
+    field = _Field(box_nm, pixel_nm, sigma_nm, max_shift_nm)
+    tf, tn = field.template(template_img)
+    return _align_one(np.asarray(points_xy, dtype=float), tf, tn, field, angles)[0]
 
 
-def _align_all(particles_c, template, *, box_nm, pixel_nm, angles, sigma_nm,
-               executor, on_done=None):
-    """Align every particle's XY to ``template`` (rotation search + FFT shift),
-    optionally in parallel via *executor*. The template ``rfft2`` + norm are
+def _align_all(particles_c, template, *, field: _Field, angles, executor, on_done=None,
+               want_images=False):
+    """Align every particle's XY to ``template`` (rotation search + finite-field
+    shift), optionally in parallel via *executor*. The template FFT + norm are
     computed **once** here and shared across all particles. ``on_done()`` (if given)
     is called once per finished particle, in the calling thread (so it is safe for
-    progress reporting). Returns a list of transforms in particle order."""
-    template_f = np.fft.rfft2(template)
-    template_norm = float(np.linalg.norm(template))
-    shape = template.shape
-    transforms: list = [None] * len(particles_c)
+    progress reporting). Returns ``(transforms, infos)`` in particle order."""
+    template_f, template_norm = field.template(template)
+    out: list = [None] * len(particles_c)
     if executor is None:
         for i, p in enumerate(particles_c):
-            transforms[i] = _align_one(p[:, :2], template_f, template_norm, shape,
-                                       box_nm, pixel_nm, angles, sigma_nm)
+            out[i] = _align_one(p[:, :2], template_f, template_norm, field, angles, want_images)
             if on_done is not None:
                 on_done()
     else:
         futures = {
-            executor.submit(_align_one, p[:, :2], template_f, template_norm, shape,
-                            box_nm, pixel_nm, angles, sigma_nm): i
+            executor.submit(_align_one, p[:, :2], template_f, template_norm, field, angles,
+                            want_images): i
             for i, p in enumerate(particles_c)}
         for fut in as_completed(futures):
-            transforms[futures[fut]] = fut.result()
+            out[futures[fut]] = fut.result()
             if on_done is not None:
                 on_done()
-    return transforms
-
-
-def _aligned_image(particle_c, transform, box_nm, pixel_nm, sigma_nm):
-    theta, dx, dy, _score = transform
-    ap = transform_points(particle_c[:, :2], theta, dx, dy)
-    return render_points(ap, box_nm, pixel_nm, sigma_nm)
+    return [o[0] for o in out], [o[1] for o in out]
 
 
 # --------------------------------------------------------------------------- #
@@ -469,18 +741,88 @@ def _pool(particles_c, transforms) -> np.ndarray:
     return np.vstack(pooled) if pooled else np.empty((0, 3))
 
 
+#: The transform of a particle that has none (no usable point, or no reference).
+_NO_ALIGNMENT = (float("nan"),) * 4
+
+
+def _exclusions_for(particles_c, rings, correct_tilt, tilt_axis, ring_options, exclude,
+                    field: _Field, override_qc=()):
+    """The caller's exclusions, particles with no usable point, and -- with the
+    ring preparation only -- the NPC-mode verdicts.
+
+    A point is usable when it is finite and inside the alignment field (what the
+    registration scores, :func:`_usable_xy`); a particle with none cannot be
+    aligned, so it is excluded before any reference is learned. *override_qc*
+    (indices) waives the NPC-mode verdict for those particles -- a verdict made
+    elsewhere, e.g. a fit table's Accepted column; the flags of a particle it
+    actually overrides say so -- but never the caller's exclusions or the lack
+    of a usable point. Returns ``(exclude, flags, unusable)``."""
+    excl = _exclusions(exclude, len(particles_c))
+    unusable: set = set()
+    for i, p in enumerate(particles_c):
+        P = np.asarray(p, float)
+        if P.ndim != 2 or P.shape[0] == 0 or not np.any(np.all(np.isfinite(P[:, :2]), axis=1)):
+            excl.setdefault(i, "no usable points")
+        elif _usable_xy(P, field).shape[0] == 0:
+            excl.setdefault(i, f"no usable points: none within the alignment field "
+                               f"({field.reach:.0f} nm of the centre)")
+        else:
+            continue
+        unusable.add(i)
+    flags: list = [[] for _ in particles_c]
+    if correct_tilt and tilt_axis == "ring":
+        qc, flags = npc_quality(particles_c, rings, ring_options)
+        waive = {int(i) for i in (override_qc or ())}
+        for i, why in qc.items():
+            if i in waive and i not in unusable:
+                flags[i] = [*flags[i], f"NPC check waived by verdict ({why})"]
+            else:
+                excl.setdefault(i, why)
+    return excl, flags, unusable
+
+
+def _withhold(unusable, transforms, infos) -> None:
+    """No alignment for the particles that have no usable point (in place)."""
+    for i in unusable:
+        transforms[i] = _NO_ALIGNMENT
+        infos[i] = {**(infos[i] or {}), "usable": False, "aligned": False}
+
+
 def average_template_provided(particles, template_img, *, box_nm=DEFAULT_BOX_NM,
                               pixel_nm=DEFAULT_PIXEL_NM, n_angles=DEFAULT_N_ANGLES,
                               sigma_nm: float | None = None, correct_tilt: bool = False,
-                              progress=None, n_workers=None) -> dict:
+                              tilt_axis: str = "plane", ring_options: dict | None = None,
+                              progress=None, n_workers=None, exclude=None,
+                              max_shift_nm: float | None = None,
+                              rotation_period_deg: float = 360.0, override_qc=()) -> dict:
     """Align every particle to a fixed template image and pool them.
 
-    ``correct_tilt`` first PCA-untilts each particle (3-D data); ``progress(done,
-    total)`` (optional) is called once per aligned particle. ``n_workers`` (``None``
-    → all CPUs) parallelises the per-particle alignment across cores."""
-    angles = np.linspace(0.0, 360.0, int(n_angles), endpoint=False)
+    ``correct_tilt`` first untilts each particle (3-D data) about its
+    ``tilt_axis`` (see the module docstring); ``progress(done, total)``
+    (optional) is called once per aligned particle. ``n_workers`` (``None`` →
+    all CPUs) parallelises the per-particle alignment across cores.
+
+    *exclude* (``{index: reason}``) keeps particles out of the average; they
+    are still aligned, for inspection. ``particle_transforms[i]`` is None for
+    them (so other channels replay exactly the pooled particles), while
+    ``candidate_transforms`` holds every particle's transform -- None for a
+    particle with no usable point (none finite, or none inside the alignment
+    field), which has no alignment and is always excluded.
+
+    Registration is finite-field (:class:`_Field`): the scored overlap is the
+    one the applied translation produces. ``max_shift_nm`` limits the shift to a
+    disc; ``rotation_period_deg`` is the template's repeat
+    (:func:`template_rotation_period`), searched with ``n_angles`` steps. With
+    the ring preparation the NPC-mode check (:func:`npc_quality`) adds its
+    exclusions, except for the particles in *override_qc* (a verdict made elsewhere)."""
+    period = float(rotation_period_deg)
+    angles = np.linspace(0.0, period, int(n_angles), endpoint=False)
     sigma_nm = pixel_nm if sigma_nm is None else sigma_nm
-    particles_c, tilts, prep_mats = _prepare_particles(particles, correct_tilt)
+    particles_c, tilts, prep_mats, rings = _prepare_particles(particles, correct_tilt,
+                                                              tilt_axis, ring_options)
+    field = _Field(box_nm, pixel_nm, sigma_nm, max_shift_nm)
+    excl, flags, unusable = _exclusions_for(particles_c, rings, correct_tilt, tilt_axis,
+                                            ring_options, exclude, field, override_qc)
     total = len(particles_c)
     done = [0]
 
@@ -492,61 +834,182 @@ def average_template_provided(particles, template_img, *, box_nm=DEFAULT_BOX_NM,
     lease = acquire_cpu_threads(_wanted_workers(n_workers, total))
     executor = ThreadPoolExecutor(max_workers=lease.threads) if lease.threads > 1 else None
     try:
-        transforms = _align_all(particles_c, template_img, box_nm=box_nm,
-                                pixel_nm=pixel_nm, angles=angles, sigma_nm=sigma_nm,
-                                executor=executor, on_done=_tick)
+        transforms, infos = _align_all(particles_c, template_img, field=field, angles=angles,
+                                       executor=executor, on_done=_tick)
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
         lease.release()
-    pooled = _pool(particles_c, transforms)
+    _withhold(unusable, transforms, infos)
+    keep = [i for i in range(total) if i not in excl]
+    pooled = _pool([particles_c[i] for i in keep], [transforms[i] for i in keep])
     avg_img = render_points(pooled[:, :2], box_nm, pixel_nm, sigma_nm) if pooled.size else \
         np.zeros_like(template_img)
     scores = np.array([t[3] for t in transforms])
-    mats4 = [_matrix_2d(t[0], t[1], t[2]) @ M for t, M in zip(transforms, prep_mats)]
+    cand = [None if i in unusable else _matrix_2d(t[0], t[1], t[2]) @ M
+            for i, (t, M) in enumerate(zip(transforms, prep_mats))]
     return {"points": pooled, "average_image": avg_img, "template": template_img,
-            "transforms": transforms, "particle_transforms": mats4,
-            "scores": scores, "n_particles": len(particles_c),
-            "table": image_particle_table(transforms, particles_c, tilts),
-            "box_nm": box_nm, "pixel_nm": pixel_nm, "mode": "template",
-            "mean_tilt_deg": float(np.mean(tilts)) if tilts else 0.0}
+            "transforms": transforms,
+            "particle_transforms": [None if i in excl else m for i, m in enumerate(cand)],
+            "candidate_transforms": cand,
+            "scores": scores, "n_particles": len(particles_c), "n_accepted": len(keep),
+            "table": image_particle_table(transforms, particles_c, tilts, excl, infos, rings,
+                                          flags),
+            "box_nm": box_nm, "pixel_nm": pixel_nm, "pixel_nm_effective": field.px,
+            "max_shift_nm": max_shift_nm, "rotation_period_deg": period, "mode": "template",
+            "mean_tilt_deg": _mean_tilt(tilts)}
+
+
+#: How a template-free run ended. "fixed point": every transform repeated, so
+#: the reference cannot change; "plateau": the score gained less than ``tol``
+#: (relative); "iteration limit": ``n_iter`` reached; "score decreased": the
+#: score fell, which the exact update rules out -- a fault signal, and the best
+#: iterate is returned.
+STOP_FIXED, STOP_PLATEAU, STOP_LIMIT, STOP_DECREASE = (
+    "fixed point", "plateau", "iteration limit", "score decreased")
+#: No run at all: every particle was kept out (no reference can be learned, no
+#: particle is aligned; the table still has a row and reason for each), or the
+#: input was empty.
+STOP_NONE_LEFT, STOP_NO_INPUT = "no particle to learn from", "no input"
+
+
+def _usable_xy(pts, field: _Field) -> np.ndarray:
+    """Finite XY points inside the canvas' inscribed disc (what is scored)."""
+    P = np.asarray(pts, float)
+    if P.ndim != 2 or P.shape[0] == 0:
+        return np.empty((0, 2))
+    P = P[np.all(np.isfinite(P[:, :2]), axis=1), :2]
+    return P[np.hypot(P[:, 0], P[:, 1]) <= field.reach]
+
+
+def _rotational_start(parts, field: _Field) -> np.ndarray:
+    """The seed-free initial reference: the box views of all particles, each
+    divided by the norm of its canvas image (equal weight per particle), summed
+    and averaged over rotation (its radial profile spread over the box)."""
+    acc = np.zeros((field.n, field.n))
+    for p in parts:
+        xy = _usable_xy(p, field)
+        if xy.shape[0] == 0:
+            continue
+        H = _render_canvas(xy, field, [0.0])[0]
+        norm = float(np.linalg.norm(H))
+        if norm > 0:
+            acc += field.crop(H, 0, 0) / norm
+    c = (np.arange(field.n) + 0.5) * field.px - field.half
+    r = np.hypot(*np.meshgrid(c, c, indexing="ij"))
+    ring = np.floor(r / field.px).astype(int)
+    profile = np.bincount(ring.ravel(), weights=acc.ravel()) / np.maximum(
+        np.bincount(ring.ravel()), 1)
+    return profile[ring] / max(len(parts), 1)
+
+
+def _symmetrised_reference(parts, transforms, norms, fold: int, field: _Field,
+                           sigma_nm) -> np.ndarray:
+    """The Cn-symmetric reference: every aligned particle (weight 1/its canvas
+    norm) rendered at the ``fold`` rotations, exactly in point space, one blur."""
+    edges = np.linspace(-field.half, field.half, field.n + 1)
+    acc = np.zeros((field.n, field.n))
+    for p, t, norm in zip(parts, transforms, norms):
+        if not norm:
+            continue
+        moved = transform_points(_usable_xy(p, field), t[0], t[1], t[2])
+        for j in range(fold):
+            q = transform_points(moved, 360.0 * j / fold)
+            H, _, _ = np.histogram2d(q[:, 0], q[:, 1], bins=[edges, edges])
+            acc += H / norm
+    if field.sigma_px:
+        acc = _blur(acc, field.sigma_px)
+    return acc / (len(parts) * fold)
 
 
 def average_template_free(particles, *, box_nm=DEFAULT_BOX_NM, pixel_nm=DEFAULT_PIXEL_NM,
                           n_angles=DEFAULT_N_ANGLES, n_iter=DEFAULT_N_ITERS,
-                          tol=DEFAULT_CONV_TOL, sigma_nm: float | None = None, seed: int = 0,
-                          correct_tilt: bool = False, progress=None, n_workers=None) -> dict:
-    """Reference-free 2-D averaging: seed the reference from one particle, then
-    iterate *align-all → mean → repeat* until convergence.
+                          tol=DEFAULT_CONV_TOL, sigma_nm: float | None = None,
+                          correct_tilt: bool = False, tilt_axis: str = "plane",
+                          ring_options: dict | None = None, progress=None,
+                          n_workers=None, exclude=None, max_shift_nm: float | None = None,
+                          rotation_period_deg: float = 360.0,
+                          reference_symmetry: int | None = None, override_qc=()) -> dict:
+    """Reference-free 2-D averaging: *align all → rebuild the reference → repeat*.
 
-    This is an EM-style coordinate ascent — each round maximises the mean alignment
-    **score** (cross-correlation) against the current reference, then rebuilds the
-    reference as the mean, so the score is monotonically non-decreasing and reaches
-    a fixed point. **Early stop:** iteration ends when the relative score
-    improvement drops below ``tol`` (like ``GaussianMixture(tol=)``); ``n_iter`` is
-    then only a safety cap. ``tol <= 0`` disables early stop (always run ``n_iter``).
+    **The objective** is the mean alignment score
+    ``J(T, g) = mean_i ⟨T, A_i(g_i)⟩ / (‖T‖ ‖S_i‖)``: ``A_i`` is particle *i*'s
+    box view under its transform ``g_i`` -- exactly the image the finite-field
+    search scored -- and ``S_i`` its whole canvas image. Each particle therefore
+    weighs the same, however many points it has.
 
-    ``correct_tilt`` first PCA-untilts each particle (3-D data); ``progress(done,
-    total)`` (optional) is called per particle-alignment (``total = n_iter ×
+    * **Start** (no seed particle): the rotational average of all particles'
+      normalised box views, so no single particle sets the first reference.
+    * **Reference update**: ``T ← mean_i A_i / ‖S_i‖``, the exact maximiser of
+      ``J`` for the current transforms (Cauchy–Schwarz). The search grid (angles
+      and lags) is the same every iteration and contains the previous
+      transforms, so ``J`` cannot decrease.
+    * **Stop** (``status``): fixed point (every transform repeated, so the
+      reference cannot change), plateau (relative gain ≤ ``tol``), iteration
+      limit, or score decreased (a fault; the best iterate is returned).
+      ``converged`` is True for the first two. ``tol <= 0`` disables both early
+      stops and always runs ``n_iter`` (the decrease check stays).
+
+    The objective is the 2-D image correlation only, with no symmetry: with
+    sparse labelling the reference can gather the brightest corners into one
+    sector. A rising score does not show the structure is right.
+
+    ``reference_symmetry=k`` (the NPC-assisted mode, never a default) projects
+    each new reference onto Ck in point space; search one period
+    (``rotation_period_deg=360/k``). Every particle is still pooled once. That
+    projection breaks the exact monotonicity argument: there ``J`` is only
+    measured, and the best iterate is kept.
+
+    ``correct_tilt`` first untilts each particle (3-D data) about its
+    ``tilt_axis`` (see the module docstring); ``progress(done, total)``
+    (optional) is called per particle-alignment (``total = n_iter ×
     n_particles``; the bar simply finishes early on convergence). ``n_workers``
     (``None`` → all CPUs) parallelises the per-particle alignment within each
-    iteration; iterations stay sequential (each needs the previous mean)."""
-    angles = np.linspace(0.0, 360.0, int(n_angles), endpoint=False)
+    iteration; iterations stay sequential (each needs the previous reference).
+
+    *exclude* (``{index: reason}``) particles take no part in learning the
+    reference: not in the start, not in any update, not in the score. They are
+    aligned to the returned reference for inspection only and are not pooled
+    (``particle_transforms[i]`` None; ``candidate_transforms`` holds every
+    particle's). Registration, ``max_shift_nm``, ``rotation_period_deg``, the
+    NPC-mode check, *override_qc* and particles with no usable point are as in
+    :func:`average_template_provided`.
+
+    When every particle is kept out, no reference can be learned and nothing is
+    aligned: the status is :data:`STOP_NONE_LEFT`, and the table, the transforms
+    (NaN) and the transform lists (None) still hold one entry per particle, with
+    its reason. An empty input gives :data:`STOP_NO_INPUT` and an empty table."""
+    angles = np.linspace(0.0, float(rotation_period_deg), int(n_angles), endpoint=False)
     sigma_nm = pixel_nm if sigma_nm is None else sigma_nm
-    particles_c, tilts, prep_mats = _prepare_particles(particles, correct_tilt)
-    if not particles_c:
-        return {"points": np.empty((0, 3)), "average_image": np.zeros((8, 8)),
-                "template": np.zeros((8, 8)), "transforms": [], "particle_transforms": [],
-                "scores": np.empty(0), "table": [], "n_particles": 0, "iterations": 0,
-                "converged": False, "box_nm": box_nm, "pixel_nm": pixel_nm, "mode": "free"}
-    # seed reference from the particle with the most localizations (most defined)
-    seed_idx = int(np.argmax([p.shape[0] for p in particles_c]))
-    template = render_points(particles_c[seed_idx][:, :2], box_nm, pixel_nm, sigma_nm)
-    transforms = [(0.0, 0.0, 0.0, 0.0)] * len(particles_c)
+    fold = int(reference_symmetry) if reference_symmetry else 0
+    particles_c, tilts, prep_mats, rings = _prepare_particles(particles, correct_tilt,
+                                                              tilt_axis, ring_options)
+    field = _Field(box_nm, pixel_nm, sigma_nm, max_shift_nm)
+    excl, flags, unusable = _exclusions_for(particles_c, rings, correct_tilt, tilt_axis,
+                                            ring_options, exclude, field, override_qc)
+    keep = [i for i in range(len(particles_c)) if i not in excl]
+    if not keep:
+        n = len(particles_c)
+        none_t = [_NO_ALIGNMENT] * n
+        none_i = [{"usable": i not in unusable, "aligned": False} for i in range(n)]
+        return {"points": np.empty((0, 3)), "average_image": np.zeros((field.n, field.n)),
+                "template": np.zeros((field.n, field.n)), "transforms": none_t,
+                "particle_transforms": [None] * n, "candidate_transforms": [None] * n,
+                "scores": np.full(n, np.nan),
+                "table": image_particle_table(none_t, particles_c, tilts, excl, none_i, rings,
+                                              flags),
+                "n_particles": n, "n_accepted": 0, "iterations": 0, "converged": False,
+                "status": STOP_NONE_LEFT if n else STOP_NO_INPUT, "score_history": [],
+                "reference_symmetry": fold or None, "box_nm": box_nm, "pixel_nm": pixel_nm,
+                "pixel_nm_effective": field.px, "max_shift_nm": max_shift_nm,
+                "rotation_period_deg": float(rotation_period_deg), "mode": "free",
+                "mean_tilt_deg": _mean_tilt(tilts)}
+    learn = [particles_c[i] for i in keep]
+    template = _rotational_start(learn, field)
     history: list[float] = []
     n_it = max(int(n_iter), 1)
     tol = float(tol)
-    total = n_it * len(particles_c)
+    total = n_it * len(learn) + len(excl)
     done = [0]
 
     def _tick():
@@ -554,41 +1017,78 @@ def average_template_free(particles, *, box_nm=DEFAULT_BOX_NM, pixel_nm=DEFAULT_
         if progress is not None:
             progress(done[0], total)
 
+    def _same(a, b) -> bool:
+        return all(x[0] == y[0] and x[1] == y[1] and x[2] == y[2] for x, y in zip(a, b))
+
     lease = acquire_cpu_threads(_wanted_workers(n_workers, len(particles_c)))
     executor = ThreadPoolExecutor(max_workers=lease.threads) if lease.threads > 1 else None
-    converged = False
+    status = STOP_LIMIT
+    best: tuple | None = None                 # (score, transforms, infos, reference)
     try:
-        prev = None
+        prev_score, prev_trans = None, None
         for _ in range(n_it):
-            transforms = _align_all(particles_c, template, box_nm=box_nm,
-                                    pixel_nm=pixel_nm, angles=angles, sigma_nm=sigma_nm,
-                                    executor=executor, on_done=_tick)
-            imgs = [_aligned_image(p, t, box_nm, pixel_nm, sigma_nm)
-                    for p, t in zip(particles_c, transforms)]
-            template = np.mean(imgs, axis=0)
-            score = float(np.mean([t[3] for t in transforms]))
+            learned, learned_info = _align_all(learn, template, field=field, angles=angles,
+                                               executor=executor, on_done=_tick,
+                                               want_images=True)
+            score = float(np.mean([t[3] for t in learned]))
             history.append(score)
-            # EM-style convergence: relative gain in the objective below tol → the
-            # reference has stabilised and further iterations reproduce it.
-            if tol > 0 and prev is not None and (score - prev) <= tol * max(abs(prev), 1e-12):
-                converged = True
+            if best is None or score > best[0]:
+                best = (score, learned, learned_info, template)
+            if tol > 0 and prev_trans is not None and _same(learned, prev_trans):
+                status = STOP_FIXED
                 break
-            prev = score
+            if prev_score is not None and score < prev_score - 1e-12 * max(abs(prev_score), 1.0):
+                status = STOP_DECREASE
+                break
+            if tol > 0 and prev_score is not None and score - prev_score <= tol * abs(prev_score):
+                status = STOP_PLATEAU
+                break
+            norms = [inf["norm"] for inf in learned_info]
+            if fold:
+                template = _symmetrised_reference(learn, learned, norms, fold, field, sigma_nm)
+            else:
+                acc = np.zeros((field.n, field.n))
+                for inf in learned_info:
+                    if inf["norm"] > 0 and inf["image"] is not None:
+                        acc += inf["image"] / inf["norm"]
+                template = acc / len(learn)
+            prev_score, prev_trans = score, learned
+        assert best is not None
+        _score, learned, learned_info, template = best
+        # Excluded particles: aligned to the returned reference for inspection only.
+        inspected, inspected_info = (
+            _align_all([particles_c[i] for i in sorted(excl)], template, field=field,
+                       angles=angles, executor=executor, on_done=_tick)
+            if excl else ([], []))
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
         lease.release()
-    pooled = _pool(particles_c, transforms)
+    transforms: list = [None] * len(particles_c)
+    infos: list = [None] * len(particles_c)
+    for i, t, inf in zip(keep, learned, learned_info):
+        transforms[i], infos[i] = t, {k: v for k, v in inf.items() if k != "image"}
+    for i, t, inf in zip(sorted(excl), inspected, inspected_info):
+        transforms[i], infos[i] = t, inf
+    _withhold(unusable, transforms, infos)
+    pooled = _pool(learn, learned)
     avg_img = render_points(pooled[:, :2], box_nm, pixel_nm, sigma_nm)
-    mats4 = [_matrix_2d(t[0], t[1], t[2]) @ M for t, M in zip(transforms, prep_mats)]
+    cand = [None if i in unusable else _matrix_2d(t[0], t[1], t[2]) @ M
+            for i, (t, M) in enumerate(zip(transforms, prep_mats))]
     return {"points": pooled, "average_image": avg_img, "template": template,
-            "transforms": transforms, "particle_transforms": mats4,
+            "transforms": transforms,
+            "particle_transforms": [None if i in excl else m for i, m in enumerate(cand)],
+            "candidate_transforms": cand,
             "scores": np.array([t[3] for t in transforms]),
-            "table": image_particle_table(transforms, particles_c, tilts),
-            "n_particles": len(particles_c), "iterations": len(history),
-            "converged": converged, "score_history": history, "box_nm": box_nm,
-            "pixel_nm": pixel_nm, "mode": "free",
-            "mean_tilt_deg": float(np.mean(tilts)) if tilts else 0.0}
+            "table": image_particle_table(transforms, particles_c, tilts, excl, infos, rings,
+                                          flags),
+            "n_particles": len(particles_c), "n_accepted": len(keep),
+            "iterations": len(history), "status": status,
+            "converged": status in (STOP_FIXED, STOP_PLATEAU), "score_history": history,
+            "reference_symmetry": fold or None, "box_nm": box_nm,
+            "pixel_nm": pixel_nm, "pixel_nm_effective": field.px, "max_shift_nm": max_shift_nm,
+            "rotation_period_deg": float(rotation_period_deg), "mode": "free",
+            "mean_tilt_deg": _mean_tilt(tilts)}
 
 
 def average_particles(particles, *, mode="free", template_img=None, **kwargs) -> dict:

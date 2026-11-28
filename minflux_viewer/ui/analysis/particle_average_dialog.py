@@ -22,8 +22,9 @@ Workflow:
 Average methods:
   * *template-free* — reference-free image alignment;
   * *template-provided* — align to a geometry template;
-  * *NPC two-ring model fit* — unbiased canonical 8-corner two-ring fit
-    (``analysis.npc_geomfit``), with LoG sub-unit seeding.
+  * *NPC two-ring model fit* — parametric 8-corner two-ring maximum-likelihood
+    fit (``analysis.npc_geomfit``), started from the fitted double-ring axis and
+    from +Z, optionally seeded from LoG sub-units.
 
 Modeless / non-owned per the project window convention.
 """
@@ -60,12 +61,16 @@ from PyQt6.QtWidgets import (
 
 from minflux_viewer.analysis import conv_segmentation as cs
 from minflux_viewer.analysis import particle_average as pa
+from minflux_viewer.analysis import particle_overlap as po
+from minflux_viewer.analysis import particle_stats as pstats
+from minflux_viewer.analysis.npc_geomfit import DEFAULT_INTER_BOUNDS
 from minflux_viewer.core.app_state import format_progress_bar
 from minflux_viewer.core.computation_snapshot import readonly_array
 from minflux_viewer.core.particle_extract import (
     extract_particles,
     load_any_dataset,
     records_from_roi_json,
+    source_identity,
 )
 from minflux_viewer.core.particle_set import ParticleData, load_particle_set, save_particle_set
 from minflux_viewer.core.roi_selection import rectangle_bounds
@@ -76,6 +81,17 @@ from minflux_viewer.ui.common.background_tasks import (
 )
 
 _TEMPLATE_MODELS = ("ring", "disk", "gaussian", "npc")
+#: Methods that align images (rotation search + finite-field shift).
+_IMAGE_METHODS = ("free", "template", "npc_free")
+#: The NPC-assisted reference's symmetry.
+_NPC_FOLD = 8
+#: Image methods' double-ring axial correction: the tilt cap searched, and the
+#: ring separation asserted (nm, at the data's axial scale).
+_RING_TILT_MAX_DEG = 30.0
+_RING_INTER_MIN_NM = 30.0
+#: Largest XY shift after a successful ring centring (nm; 0 = no limit): about a
+#: fifth of a 100 nm pore. A trial default (the NPC check's D3); recorded per run.
+_RING_MAX_SHIFT_NM = 20.0
 
 # The NPC 8-fold template model is kept **local** to the particle-average plugin so
 # it does not leak into the Convolution Segmentation geometry registry
@@ -96,6 +112,146 @@ def _template_model_spec(key: str):
         return "NPC ring (8-fold)", _NPC_TEMPLATE_PARAMS
     m = cs.GEOMETRY_MODELS[key]
     return m.label, m.params
+
+
+def _overlap_snapshot(particles) -> list:
+    """What the overlap check reads from each particle, captured on the UI
+    thread so a later collect/remove cannot change a submitted run."""
+    from types import SimpleNamespace
+
+    def ro(a):
+        return None if a is None else readonly_array(np.asarray(a))
+
+    keys = ("source_identity", "rezero_offset", "z_scaling_factor", "z_scale", "transform_4x4")
+    return [SimpleNamespace(points=ro(p.points), tid=ro(p.tid), loc=ro(p.loc),
+                            source_row=ro(p.source_row),
+                            meta={k: p.meta[k] for k in keys if k in (p.meta or {})})
+            for p in particles]
+
+
+def _digest(arr, dtype) -> str:
+    """SHA-256 of an array's shape and its values as *dtype* (little-endian)."""
+    import hashlib
+
+    a = np.ascontiguousarray(np.asarray(arr), dtype=dtype)
+    h = hashlib.sha256(repr(tuple(a.shape)).encode("ascii"))
+    h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def _observations(p) -> dict:
+    """Which localizations of the source a particle holds: its source rows,
+    identified by count, range and the SHA-256 of the sorted row numbers
+    (int64, little-endian) -- or why that is unknown."""
+    rows = getattr(p, "source_row", None)
+    if rows is None:
+        return {"available": False,
+                "reason": "no source rows recorded (a particle set saved before row identity "
+                          "was kept, or points without a source dataset)"}
+    r = np.sort(np.asarray(rows, dtype=np.int64).ravel())
+    return {"available": True, "n": int(r.size),
+            "min": int(r[0]) if r.size else None, "max": int(r[-1]) if r.size else None,
+            "sha256": _digest(r, "<i8"), "digest": "sorted int64 source rows"}
+
+
+def _run_sources(particles) -> list:
+    """Per-particle provenance: where each particle came from, which source
+    localizations it holds (``observations``), the coordinate recipe that made
+    its points (re-zero offset, Z scaling factor, Z scale, display transform;
+    None = not recorded) and digests of the points and trace ids it brought.
+    A dataset fingerprint alone identifies the acquisition, not the crop."""
+    out = []
+    for p in particles:
+        meta = p.meta or {}
+        tf = meta.get("transform_4x4")
+        out.append({
+            "source": p.source, "roi": p.roi_name, "n_locs": p.n_locs,
+            "source_identity": meta.get("source_identity") or None,
+            "observations": _observations(p),
+            "rezero_offset": meta.get("rezero_offset"),
+            "z_scaling_factor": meta.get("z_scaling_factor"),
+            "z_scale": meta.get("z_scale"),
+            "transform_4x4": None if tf is None else np.asarray(tf, float).reshape(4, 4),
+            "source_version": meta.get("source_version"),
+            "points_sha256": _digest(p.points, "<f8"),
+            "tid_sha256": None if p.tid is None else _digest(p.tid, "<f8"),
+        })
+    return out
+
+
+def _fit_input(arrays, trace_grouping: bool) -> dict:
+    """Digest of exactly what the fitter received (after any trace grouping)."""
+    import hashlib
+
+    h = hashlib.sha256()
+    n = 0
+    for a in arrays:
+        A = np.asarray(a, float)
+        n += int(A.shape[0]) if A.ndim else 0
+        h.update(_digest(A, "<f8").encode("ascii"))
+    return {"trace_grouping": bool(trace_grouping), "n_particles": len(arrays),
+            "n_points": n, "sha256": h.hexdigest(),
+            "digest": "SHA-256 over each particle's float64 fit-input digest, in order"}
+
+
+def _image_job_bytes(payload_bytes: int, *, box_nm: float, pixel_nm: float, n_angles: int,
+                     n_particles: int, peak_points: int) -> int:
+    """Admission estimate (bytes) for an image-method job: its inputs and
+    results (8× the input bytes), each concurrent worker's angle stack of canvas
+    histograms/FFTs and rotated points, and one reference/canvas image."""
+    from minflux_viewer.core.execution import CPU_THREADS
+
+    grid = max(8, int(round(box_nm / max(pixel_nm, 1e-6))))
+    canvas = grid + 2 * ((grid + 1) // 2)              # the finite-field canvas (pa._Field)
+    workers = min(max(1, int(n_particles)), CPU_THREADS.per_lease)
+    return int(8 * payload_bytes + workers * int(n_angles) * (64 * canvas**2 + 64 * peak_points)
+               + 64 * canvas**2)
+
+
+_TABLE_REJECT = "rejected in the fit table"
+_TABLE_KEPT = "kept out by the fit table: "
+
+
+def _table_reason(row: dict) -> str:
+    """The reason a row the fit table shows as rejected stays out of a re-run:
+    rejected there (by hand or the filter) when its run accepted it, else the
+    run's own reason, carried forward (never stacked on repeated re-runs)."""
+    q = str(row.get("qc") or "")
+    if row.get("accepted") or not q:
+        return _TABLE_REJECT
+    return q if (q == _TABLE_REJECT or q.startswith(_TABLE_KEPT)) else _TABLE_KEPT + q
+
+
+def _nothing_pooled_text(method: str, table: list, status: str | None) -> str:
+    """Why a run pooled nothing, for the status line: the model fit's gates, or
+    (image methods) the reasons in the QC column, and the way forward."""
+    if method == "geomfit":
+        return ("No particles passed the average / GoF gate. "
+                "See the fit table; try widening bounds or lowering Min GoF.")
+    if not table:
+        return "No particle to average."
+    if any(r.get("accepted") for r in table):
+        return "No localizations were pooled; see the fit table."
+    from collections import Counter
+
+    def kind(r):
+        q = str(r.get("qc") or "not accepted").split(":")[0]
+        return "duplicate" if q.startswith("duplicate") else q
+
+    why = ", ".join(f"{k} ({n})" for k, n in Counter(kind(r) for r in table).most_common())
+    text = f"No particle entered the average: all {len(table)} were kept out — {why} (QC column)."
+    if method in ("free", "npc_free") and status == pa.STOP_NONE_LEFT:
+        text += " No reference could be learned, so no particle is aligned."
+    return text + (" Accept particles by hand in the fit table and use 'Re-run with these "
+                   "verdicts', or relax the checks and run again.")
+
+
+def _merge_overlap(table: list, report: dict) -> None:
+    """Add the overlap columns to a result table (rows parallel to particles)."""
+    rows = report.get("rows") or []
+    for i, row in enumerate(table):
+        if i < len(rows):
+            row.update(rows[i].as_table())
 
 
 class _AverageSignals(BackgroundTaskSignals):
@@ -137,13 +293,14 @@ class ParticleAverageWindow(QDialog):
         self._channel_luts: dict[str, str] = {}
         self._ref_channel_name = ""
         self._template_spins: dict[str, QDoubleSpinBox] = {}
-        self._task = None            # running background averaging task (keep a ref)
+        self._task: _AverageTask | None = None   # running background task (keep a ref)
         self._last_pct = -1
         self._pending: dict = {}
 
         self._build_ui()
         self._refresh_rois()
         self._on_method_changed()
+        self._on_tilt_axis_changed()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -206,7 +363,19 @@ class ParticleAverageWindow(QDialog):
         self._method = QComboBox()
         self._method.addItem("Template-free (reference-free)", "free")
         self._method.addItem("Template-provided (geometry)", "template")
-        self._method.addItem("NPC two-ring model fit (8-fold, unbiased)", "geomfit")
+        self._method.addItem("NPC-assisted reference averaging (8-fold)", "npc_free")
+        self._method.addItem("NPC two-ring model fit (3-D, 8-fold)", "geomfit")
+        self._method.setItemData(0, (
+            "Learns the reference from the particles themselves, with equal weight per "
+            "particle and no symmetry. With sparse labelling it can gather the "
+            "brightest corners into one sector, even when every corner is labelled "
+            "equally often on average. For NPCs use the model fit, the NPC template, "
+            "or the NPC-assisted reference averaging."), Qt.ItemDataRole.ToolTipRole)
+        self._method.setItemData(2, (
+            "Template-free averaging whose reference is made 8-fold symmetric at every "
+            "update: an explicit NPC assumption, not a generic reconstruction. Each "
+            "particle is still pooled once. Selecting it turns on the NPC double-ring "
+            "axial correction."), Qt.ItemDataRole.ToolTipRole)
         self._method.currentIndexChanged.connect(self._on_method_changed)
         mv.addWidget(self._method)
 
@@ -243,10 +412,44 @@ class ParticleAverageWindow(QDialog):
             "the mean alignment score between iterations falls below this — the EM/MLE "
             "convergence rule (cf. scikit-learn GaussianMixture(tol=…)). 0 disables early "
             "stop (always run Max iterations).")
-        self._tilt_correct = QCheckBox("Correct axial tilt (3-D, per-particle PCA)")
+        self._tilt_correct = QCheckBox("Correct axial tilt (3-D, per particle)")
         self._tilt_correct.setToolTip(
-            "Un-tilt each particle onto its best-fit plane (PCA) before 2-D "
+            "Untilt each particle about the axis chosen below before the 2-D "
             "alignment, so tilted 3-D particles average correctly. No-op for 2-D data.")
+        self._tilt_axis = QComboBox()
+        self._tilt_axis.addItem("Plane normal (PCA)", "plane")
+        self._tilt_axis.addItem("NPC double ring (axis + midplane)", "ring")
+        self._tilt_axis.setToolTip(
+            "Plane normal (PCA): the smallest-variance direction, right for flat "
+            "particles. For two rings further apart than about 0.7 × their diameter "
+            "it lies in the ring plane and turns the particle on its side.\n"
+            "NPC double ring: two parallel circles on a shared axis, the axis searched "
+            "up to Ring tilt max. Each particle is centred on its ring centre and "
+            "midplane, not its centroid, which a ring with more labelled sites pulls.")
+        self._tilt_axis.currentIndexChanged.connect(self._on_tilt_axis_changed)
+        self._ring_box = QWidget()
+        rb = QFormLayout(self._ring_box)
+        rb.setContentsMargins(0, 0, 0, 0)
+        self._ring_tilt_max = self._dspin(0.0, 90.0, _RING_TILT_MAX_DEG, 0, 1.0, "°")
+        self._ring_tilt_max.setToolTip(
+            "Largest axis tilt searched. 0 keeps every axis on +Z (flat pores, as for "
+            "a nuclear envelope lying on the coverslip).")
+        self._ring_inter_min = self._dspin(0.0, 200.0, _RING_INTER_MIN_NM, 1, 1.0, " nm")
+        self._ring_inter_min.setToolTip(
+            "Smallest ring separation the axis search accepts, at the data's axial "
+            "scale. With 0 a tilted single ring is an allowed answer, and with only a "
+            "few labelled corners it can fit as well as two flat rings whose corners "
+            "are split between them.")
+        self._ring_max_shift = self._dspin(0.0, 500.0, _RING_MAX_SHIFT_NM, 1, 1.0, " nm")
+        self._ring_max_shift.setSpecialValueText("no limit")
+        self._ring_max_shift.setToolTip(
+            "Largest XY shift the alignment may apply to a particle whose ring "
+            "centre was found (0 = no limit). The ring preparation already centres "
+            "each pore, so a larger shift means the match is elsewhere; a shift that "
+            "ends on this limit is reported in the table's 'At limit' column.")
+        rb.addRow("Ring tilt max:", self._ring_tilt_max)
+        rb.addRow("Ring separation min:", self._ring_inter_min)
+        rb.addRow("Max shift from ring centre:", self._ring_max_shift)
         self._multichannel = QCheckBox("Combine overlay channels (apply transform)")
         self._multichannel.setToolTip(
             "When the active dataset is one channel of an overlay: align/average using "
@@ -261,6 +464,8 @@ class ParticleAverageWindow(QDialog):
         ib.addRow("Max iterations:", self._iters)
         ib.addRow("Convergence tol:", self._conv_tol)
         ib.addRow("", self._tilt_correct)
+        ib.addRow("Tilt axis:", self._tilt_axis)
+        ib.addRow(self._ring_box)
         ib.addRow("", self._image_group)
         mv.addWidget(self._image_box)
 
@@ -270,8 +475,16 @@ class ParticleAverageWindow(QDialog):
         gb.setContentsMargins(12, 0, 0, 0)
         self._g_diam_min = self._dspin(20.0, 300.0, 60.0, 1, 1.0, " nm")
         self._g_diam_max = self._dspin(20.0, 400.0, 130.0, 1, 1.0, " nm")
-        self._g_inter_min = self._dspin(0.0, 150.0, 0.0, 1, 1.0, " nm")
-        self._g_inter_max = self._dspin(0.0, 200.0, 80.0, 1, 1.0, " nm")
+        self._g_inter_min = self._dspin(0.0, 150.0, DEFAULT_INTER_BOUNDS[0], 1, 1.0, " nm")
+        self._g_inter_min.setToolTip(
+            "Smallest inter-ring separation, at the data's axial scale. Above 0 it "
+            "asserts two rings; 0 also allows a single, possibly tilted ring, which "
+            "sparse labelling can fit about as well as two flat rings.")
+        self._g_inter_max = self._dspin(0.0, 200.0, DEFAULT_INTER_BOUNDS[1], 1, 1.0, " nm")
+        self._g_inter_max.setToolTip(
+            "Largest inter-ring separation, at the data's axial scale. An uncorrected "
+            "Z scaling factor makes the apparent separation larger than the physical "
+            "one; fits pinned here are flagged in the table's At bound column.")
         self._g_rim_min = self._dspin(0.5, 60.0, 1.0, 1, 0.5, " nm")
         self._g_rim_max = self._dspin(0.5, 80.0, 30.0, 1, 0.5, " nm")
         self._g_tilt_max = self._dspin(0.0, 90.0, 45.0, 0, 1.0, "°")
@@ -291,9 +504,10 @@ class ParticleAverageWindow(QDialog):
         self._geom_subunit_init.setChecked(True)
         self._geom_subunit_init.setToolTip(
             "Seed each fit's radius / phase / inter-ring from LoG-detected sub-units "
-            "(the corners), for faster, more robust convergence on tricky particles. "
-            "Initialization only — the fit still refines on the localizations, so it "
-            "never biases the result. Falls back to the moment init when tid is absent.")
+            "(the corners). Initialization only: the fit still runs on the "
+            "localizations, but a local optimizer can end in a different optimum "
+            "from a different start, so the seed can change the result. Without "
+            "trace ids there are no sub-units, and the double-ring fit is the seed.")
         for lbl, w in (("Diameter min:", self._g_diam_min), ("Diameter max:", self._g_diam_max),
                        ("Inter-ring min:", self._g_inter_min), ("Inter-ring max:", self._g_inter_max),
                        ("Rim min:", self._g_rim_min), ("Rim max:", self._g_rim_max),
@@ -303,9 +517,11 @@ class ParticleAverageWindow(QDialog):
             gb.addRow(lbl, w)
         gb.addRow("", self._geom_group)
         gb.addRow("", self._geom_subunit_init)
-        info = QLabel("Fits a canonical 8-corner two-ring NPC to each particle's raw 3-D "
-                      "points (no sub-unit detection). Inter-ring min = 0 allows a single "
-                      "ring. Reports per-particle diameter/inter-ring/rim/tilt for study.")
+        info = QLabel("Fits a canonical 8-corner two-ring NPC to each particle's 3-D "
+                      "points, starting from the fitted double-ring axis and from +Z; "
+                      "the better likelihood wins. Inter-ring min = 0 also allows a "
+                      "single (possibly tilted) ring. A fit pinned at a bound is flagged "
+                      "in the table: check the Z scaling factor before widening bounds.")
         info.setStyleSheet("color:#888;"); info.setWordWrap(True)
         gb.addRow(info)
         mv.addWidget(self._geomfit_box)
@@ -357,15 +573,25 @@ class ParticleAverageWindow(QDialog):
     def _on_method_changed(self) -> None:
         m = self._method.currentData()
         self._template_box.setVisible(m == "template")
-        self._image_box.setVisible(m in ("free", "template"))
+        self._image_box.setVisible(m in _IMAGE_METHODS)
         self._geomfit_box.setVisible(m == "geomfit")
+        if m == "npc_free" and hasattr(self, "_tilt_correct"):
+            # The NPC assumption comes with the NPC double-ring preparation (and its
+            # checks); still user-changeable.
+            self._tilt_correct.setChecked(True)
+            self._tilt_axis.setCurrentIndex(self._tilt_axis.findData("ring"))
 
     def _on_geom_changed(self) -> None:
         self._rebuild_template_params()
-        # The NPC ring model targets a 3-D structure, so bundle the axial-tilt
-        # correction with it (still user-toggleable).
+        # The NPC ring model targets a 3-D double ring, so bundle the double-ring
+        # axial correction with it (still user-changeable). PCA would turn a pore
+        # whose rings are far apart on its side.
         if self._geom_combo.currentData() == "npc" and hasattr(self, "_tilt_correct"):
             self._tilt_correct.setChecked(True)
+            self._tilt_axis.setCurrentIndex(self._tilt_axis.findData("ring"))
+
+    def _on_tilt_axis_changed(self) -> None:
+        self._ring_box.setVisible(self._tilt_axis.currentData() == "ring")
 
     def _rebuild_template_params(self) -> None:
         while self._template_param_form.rowCount():
@@ -414,7 +640,7 @@ class ParticleAverageWindow(QDialog):
 
     def _multichannel_active(self) -> bool:
         """At run time: do we have collected channel data + a compatible method?"""
-        return (self._method.currentData() in ("free", "template", "geomfit")
+        return (self._method.currentData() in (*_IMAGE_METHODS, "geomfit")
                 and self._multichannel.isChecked() and len(self._channel_luts) >= 2)
 
     def _multichannel_data(self) -> dict:
@@ -514,8 +740,9 @@ class ParticleAverageWindow(QDialog):
         self._channel_luts = {name: lut for name, _d, lut in members}
         others = [(name, d) for name, d, _l in members if d is not ds]
         added = 0
+        ident = source_identity(ds)                 # once, not once per ROI
         for rec in records:
-            ps = extract_particles(ds, [rec])
+            ps = extract_particles(ds, [rec], identity=ident)
             if not ps:
                 continue
             p = ps[0]
@@ -608,7 +835,9 @@ class ParticleAverageWindow(QDialog):
             src = Path(paths[0]).name if len(paths) == 1 else f"{len(paths)} particle-set files"
         else:
             try:
-                ds = load_any_dataset(spec["data_path"], prefs=self._state.prefs)
+                ds = self._load_pair_dataset(spec["data_path"])
+                if ds is None:
+                    return                                   # MSR dataset choice cancelled
                 records = records_from_roi_json(spec["roi_path"])
                 loaded = extract_particles(ds, records)
                 src = f"{Path(spec['data_path']).name} + {Path(spec['roi_path']).name}"
@@ -633,6 +862,40 @@ class ParticleAverageWindow(QDialog):
         self._state.log(msg)
         self._status.setText(msg)
 
+    def _load_pair_dataset(self, path):
+        """The dataset of a data + ROI pair, read off-viewer.
+
+        ``.msr`` goes through the canonical MSR open path
+        (:func:`msr.quick_open.load_viewer_msr`); a file with several MINFLUX
+        datasets asks which one the ROIs belong to (None when cancelled).
+        Coordinates and the Z scaling factor are taken as that reader leaves
+        them, as for the other formats: the asynchronous post-load estimate of
+        the main window is not applied, and the factor used is recorded with
+        each particle."""
+        if Path(path).suffix.lower() != ".msr":
+            return load_any_dataset(path, prefs=self._state.prefs)
+        from minflux_viewer.msr.quick_open import load_viewer_msr
+
+        datasets = load_viewer_msr(path, prefs=self._state.prefs)
+        if not datasets:
+            raise ValueError(f"'{Path(path).name}' contains no MINFLUX dataset.")
+        if len(datasets) == 1:
+            return datasets[0]
+        return self._choose_msr_dataset(path, datasets)
+
+    def _choose_msr_dataset(self, path, datasets):
+        """Ask which dataset of a multi-dataset ``.msr`` to crop (None: cancelled)."""
+        from PyQt6.QtWidgets import QInputDialog
+
+        names = [f"{i + 1}: {getattr(d, 'name', '')}" for i, d in enumerate(datasets)]
+        choice, ok = QInputDialog.getItem(
+            self, "Choose dataset",
+            f"'{Path(path).name}' holds {len(datasets)} MINFLUX datasets. "
+            "Which one do the ROIs belong to?", names, 0, False)
+        if not ok:
+            return None
+        return datasets[names.index(choice)]
+
     # ----------------------------------------------------------- run
     def _grouped_points(self, use_grouping: bool) -> list:
         """Per-particle point arrays for a fit, optionally collapsed to trace
@@ -642,13 +905,21 @@ class ParticleAverageWindow(QDialog):
         return [pa.collapse_traces(p.points, p.tid) for p in self._particles]
 
     def _use_grouping_for(self, method: str) -> bool:
-        if method in ("free", "template"):
+        if method in _IMAGE_METHODS:
             return bool(self._image_group.isChecked())
         if method == "geomfit":
             return bool(self._geom_group.isChecked())
         return False
 
     def _run(self) -> None:
+        self._start_run(None)
+
+    def _start_run(self, verdicts: dict | None = None) -> None:
+        """Start an averaging run. *verdicts* (image methods only) re-runs with a
+        fit table's whole Accepted column (:meth:`_rerun_with_verdicts`):
+        ``{"accept": [i, ...], "reject": {i: reason}, "from_run": run_id}``,
+        0-based. Accepted particles take part even where an NPC check would keep
+        them out; rejected ones stay out with their reason."""
         if self._task is not None:
             return                                           # already averaging
         if not self._particles:
@@ -657,9 +928,10 @@ class ParticleAverageWindow(QDialog):
         if self._owner is None or not hasattr(self._owner, "add_particle_average_dataset"):
             return
         method = self._method.currentData()
+        if verdicts is not None and method not in _IMAGE_METHODS:
+            return
         n_in = len(self._particles)
         use_grouping = self._use_grouping_for(method)
-        from minflux_viewer.core.execution import CPU_THREADS
         from minflux_viewer.core.job_resources import JOB_RESOURCES, ResourceAdmissionError
 
         # Include concurrent angle-stack histograms/FFTs and rotated points.
@@ -672,12 +944,10 @@ class ParticleAverageWindow(QDialog):
         if method == "geomfit":
             estimate = 8 * payload_bytes + 8 * 1024**2
         else:
-            grid = max(8, int(round(self._box_size.value() / max(self._pixel.value(), 1e-6))))
-            angles = int(self._angles.value())
-            workers = min(max(1, n_in), CPU_THREADS.per_lease)
-            peak_points = max((len(p.points) for p in self._particles), default=0)
-            estimate = (8 * payload_bytes + workers * angles * (64 * grid**2 + 64 * peak_points)
-                        + 64 * grid**2)
+            estimate = _image_job_bytes(
+                payload_bytes, box_nm=self._box_size.value(), pixel_nm=self._pixel.value(),
+                n_angles=int(self._angles.value()), n_particles=n_in,
+                peak_points=max((len(p.points) for p in self._particles), default=0))
         try:
             lease = JOB_RESOURCES.acquire(estimate)
         except ResourceAdmissionError as exc:
@@ -686,6 +956,58 @@ class ParticleAverageWindow(QDialog):
         # Admission precedes grouping/copying, and includes raw fit-init and
         # secondary-channel inputs even when grouping collapses the reference.
         grouped = self._grouped_points(use_grouping)
+        ov_snapshot = _overlap_snapshot(self._particles)
+        sources = _run_sources(self._particles)
+        import uuid
+
+        run_id = uuid.uuid4().hex                  # ties a table, its re-runs and their records
+        v_reject = {int(i): str(why) for i, why in dict((verdicts or {}).get("reject") or {}).items()}
+        v_accept = sorted(int(i) for i in (verdicts or {}).get("accept", ()))
+
+        def _excluded(report: dict) -> dict:
+            """The overlap check's exclusions (they win) and the table's rejections."""
+            return {**v_reject, **report["exclude"]}
+
+        def _verdict_record(table: list) -> dict:
+            """What the table asked for, and what the run made of it."""
+            asked = set(v_accept)
+            return {"from_run": (verdicts or {}).get("from_run"),
+                    "accepted": [i + 1 for i in v_accept],
+                    "kept_out": {str(i + 1): why for i, why in sorted(v_reject.items())},
+                    "npc_check_waived": [i + 1 for i, r in enumerate(table)
+                                         if i in asked and "NPC check waived" in str(r.get("flags"))],
+                    "accepted_but_kept_out": {str(i + 1): r.get("qc", "") for i, r in enumerate(table)
+                                              if i in asked and not r.get("accepted")}}
+
+        def _provenance(settings: dict, report: dict, desc: str, table: list) -> dict:
+            """Run record: settings, sources, overlap outcome, the run summary and
+            (model fit) the population statistics (worker thread)."""
+            import datetime
+            run_settings = {**settings, "trace_grouping": use_grouping}
+            if verdicts is not None:
+                run_settings["table_verdicts"] = _verdict_record(table)
+            prov = pa.run_provenance(method, run_settings, sources)
+            prov["run_id"] = run_id
+            prov["fit_input"] = pa.json_ready(_fit_input(grouped, use_grouping))
+            prov["overlap"] = {"counts": report.get("counts", {}),
+                               "n_groups": report.get("n_groups", 0),
+                               "excluded": {str(k + 1): v for k, v in report["exclude"].items()}}
+            prov["result"] = desc
+            summary = pstats.run_summary(table)
+            prov["run_summary"] = summary["counts"]
+            text = summary["text"]
+            if method == "geomfit":
+                population = pstats.population_summary(table)
+                prov["population"] = pa.json_ready(population)
+                text += "\n" + pstats.describe_population(population)
+            prov["summary_text"] = text
+            prov["finished_utc"] = datetime.datetime.now(
+                datetime.timezone.utc).isoformat(timespec="seconds")
+            return prov
+
+        def _with_overlap(desc: str, report: dict) -> str:
+            line = po.describe(report)
+            return f"{desc}; {line}" if line else desc
 
         # Read every widget value on the UI thread, then build a closure that does
         # the heavy work off-thread (never touch widgets from the worker).
@@ -708,22 +1030,36 @@ class ParticleAverageWindow(QDialog):
             # transform onto them (same as template-free / template-provided).
             mc = self._multichannel_data()
 
+            g_settings = dict(diameter_bounds=dbounds, inter_bounds=ibounds, rim_bounds=rbounds,
+                              tilt_max_deg=tmax, symmetry=gsym, min_gof=gmingof,
+                              max_iter=gmaxiter, max_fev=2 * gmaxiter, subunit_init=g_subinit)
+
             def compute(progress):
                 from minflux_viewer.analysis import npc_geomfit as gfit
+                report = po.source_overlap(ov_snapshot)
                 res = gfit.average_npc_geomfit(
                     g_particles, init_particles=g_init_pts, init_tids=g_init_tids,
-                    subunit_init=g_subinit, diameter_bounds=dbounds, inter_bounds=ibounds,
-                    rim_bounds=rbounds, tilt_max_deg=tmax, symmetry=gsym,
-                    min_gof=gmingof, max_iter=gmaxiter, max_fev=2 * gmaxiter, progress=progress)
+                    exclude=report["exclude"], progress=progress, **g_settings)
+                _merge_overlap(res["table"], report)
                 diams = [r["diameter"] for r in res["table"] if np.isfinite(r.get("diameter", np.nan))]
                 med = float(np.median(diams)) if diams else float("nan")
+                n_bound = sum(1 for r in res["table"] if r.get("accepted") and r.get("at_bound"))
                 desc = (f"NPC model fit: {res['n_accepted']}/{res['n_particles']} accepted "
                         f"(converged, GoF≥{gmingof:g}, maxiter={gmaxiter}), median diameter {med:.1f} nm")
+                if n_bound:
+                    desc += (f"; {n_bound} accepted fit(s) end on a parameter bound "
+                             "(At bound column)")
+                n_amb = sum(1 for r in res["table"] if r.get("accepted") and r.get("ambiguous"))
+                if n_amb:
+                    desc += (f"; ambiguity detected for {n_amb} accepted particle(s): another "
+                             "searched optimum within 2 nats differs by > 10 nm (Ambiguous column)")
+                desc = _with_overlap(desc, report)
                 mats = res.get("particle_transforms", [])
                 extra = {
                     "table": res.get("table", []), "min_gof": gmingof, "mode": "geomfit",
                     "fits": res.get("fits", []), "aligned": res.get("aligned", []),
-                    "symmetry": gsym, "particle_transforms": mats}
+                    "symmetry": gsym, "particle_transforms": mats,
+                    "provenance": _provenance(g_settings, report, desc, res["table"])}
                 if mc["channels"]:
                     extra["channels"] = {name: pa.pool_transformed(pl, mats)
                                          for name, pl in mc["channels"].items()}
@@ -735,17 +1071,40 @@ class ParticleAverageWindow(QDialog):
             box, px = float(self._box_size.value()), float(self._pixel.value())
             n_ang = int(self._angles.value())
             tilt = bool(self._tilt_correct.isChecked())
-            tilt_tag = ", tilt-corrected" if tilt else ""
+            tilt_axis = str(self._tilt_axis.currentData())
+            ring_options = {"tilt_max_deg": float(self._ring_tilt_max.value()),
+                            "inter_min_nm": float(self._ring_inter_min.value())}
+            tilt_tag = ((", tilt-corrected (double ring)" if tilt_axis == "ring"
+                         else ", tilt-corrected (PCA)") if tilt else "")
             # Multi-channel: capture the other channels' per-particle points (UI
             # thread) so the worker can replay the reference's per-particle transform.
             mc = self._multichannel_data()
             n_locs = len(self._particles)
 
-            def _extra(res, geom):
+            ring_prep = tilt and tilt_axis == "ring"
+            max_shift = float(self._ring_max_shift.value()) if ring_prep else 0.0
+            img_settings = dict(box_nm=box, pixel_nm=px, n_angles=n_ang, sigma_nm=px,
+                                correct_tilt=tilt, tilt_axis=tilt_axis, ring_options=ring_options,
+                                max_shift_nm=max_shift if max_shift > 0 else None)
+
+            def _image_summary(res) -> str:
+                """Exclusions and limits the table shows, for the result line."""
+                rows = res.get("table", [])
+                qc = sum(1 for r in rows if r.get("qc") and not r["qc"].startswith("duplicate"))
+                lim = sum(1 for r in rows if r.get("accepted") and r.get("at_limit"))
+                out = ""
+                if qc:
+                    out += f"; {qc} kept out by the checks (QC column)"
+                if lim:
+                    out += f"; {lim} accepted shift(s) at the search limit (At limit column)"
+                return out
+
+            def _extra(res, geom, report, settings, desc):
                 """Result payload for the UI thread: channel pooling (multi-channel)
                 + the per-particle table + per-particle transforms + geometry (for
-                the inspector overlay)."""
+                the inspector overlay) + the run record."""
                 e: dict = {}
+                _merge_overlap(res.get("table", []), report)
                 if mc["channels"]:
                     mats = res.get("particle_transforms", [])
                     e["channels"] = {name: pa.pool_transformed(pl, mats)
@@ -753,7 +1112,10 @@ class ParticleAverageWindow(QDialog):
                     e.update({"ref_name": mc["ref_name"], "luts": mc["luts"],
                               "ref_lut": mc["ref_lut"]})
                 e.update({"table": res.get("table", []), "mode": method, "geom": geom,
-                          "particle_transforms": res.get("particle_transforms", [])})
+                          "status": res.get("status"),
+                          "particle_transforms": res.get("particle_transforms", []),
+                          "candidate_transforms": res.get("candidate_transforms"),
+                          "provenance": _provenance(settings, report, desc, res.get("table", []))})
                 return e
 
             if method == "template":
@@ -766,27 +1128,41 @@ class ParticleAverageWindow(QDialog):
                     lease.release()
                     self._status.setText(f"Could not prepare template: {exc}")
                     return
+                period = pa.template_rotation_period(key, params)
+                t_settings = {**img_settings, "rotation_period_deg": period, "template": key,
+                              "template_params": params}
 
                 def compute(progress):
+                    report = po.source_overlap(ov_snapshot)
                     res = pa.average_particles(particles, mode="template", template_img=tmpl,
-                                               box_nm=box, pixel_nm=px, n_angles=n_ang,
-                                               sigma_nm=px, correct_tilt=tilt, progress=progress)
-                    return res["points"], f"template '{key_label}'{tilt_tag}", _extra(res, (key, params))
+                                               exclude=_excluded(report), override_qc=v_accept,
+                                               progress=progress, rotation_period_deg=period,
+                                               **img_settings)
+                    desc = _with_overlap(f"template '{key_label}'{tilt_tag}" + _image_summary(res),
+                                         report)
+                    return res["points"], desc, _extra(res, (key, params), report, t_settings, desc)
             else:
                 n_iter = int(self._iters.value())
                 conv_tol = float(self._conv_tol.value())
+                assisted = method == "npc_free"
+                sym_kw = (dict(reference_symmetry=_NPC_FOLD, rotation_period_deg=360.0 / _NPC_FOLD)
+                          if assisted else {})
+                f_settings = {**img_settings, **sym_kw, "n_iter": n_iter, "tol": conv_tol}
+                label = (f"NPC-assisted reference averaging ({_NPC_FOLD}-fold)" if assisted
+                         else "template-free")
 
                 def compute(progress):
-                    res = pa.average_particles(particles, mode="free", box_nm=box, pixel_nm=px,
-                                               n_angles=n_ang, n_iter=n_iter, tol=conv_tol,
-                                               sigma_nm=px, correct_tilt=tilt, progress=progress)
-                    conv = " (converged)" if res.get("converged") else " (max iter)"
-                    return (res["points"],
-                            f"template-free, {res.get('iterations', 0)} iter{conv}{tilt_tag}",
-                            _extra(res, None))
+                    report = po.source_overlap(ov_snapshot)
+                    res = pa.average_particles(particles, mode="free", n_iter=n_iter, tol=conv_tol,
+                                               exclude=_excluded(report), override_qc=v_accept,
+                                               progress=progress, **sym_kw, **img_settings)
+                    desc = _with_overlap(
+                        f"{label}, {res.get('iterations', 0)} iter ({res.get('status', '')})"
+                        f"{tilt_tag}" + _image_summary(res), report)
+                    return res["points"], desc, _extra(res, None, report, f_settings, desc)
 
         self._pending = {"n_in": n_in, "method": method, "sources": self._n_sources(),
-                         "particles_snapshot": grouped}
+                         "particles_snapshot": grouped, "pool": list(self._particles)}
         self._last_pct = -1
         self._state.log(f"Particle average ({method}): averaging {n_in} collected particle(s)…")
         self._state.log_progress(format_progress_bar(0.0))
@@ -825,26 +1201,48 @@ class ParticleAverageWindow(QDialog):
         method = self._pending.get("method", "")
         pts_arr = np.asarray(pts)
         # Stash everything the per-particle inspector needs (snapshot at run time).
-        self._insp = {
+        # The inspector and the rebuild need every particle's transform, including
+        # the excluded ones (a hand-accepted particle is re-pooled from it).
+        cand = extra.get("candidate_transforms")
+        provenance = extra.get("provenance")
+        # This run's context. Its table window keeps it (every action of that
+        # window reads it, never a later run's); self._insp is only the latest.
+        ctx = {
             "method": method,
+            "run_id": (provenance or {}).get("run_id"),
             "particles": self._pending.get("particles_snapshot") or [],
-            "ptransforms": extra.get("particle_transforms"),
+            "ptransforms": cand if cand is not None else extra.get("particle_transforms"),
+            "provenance": provenance,
             "geom": extra.get("geom"),
-            "reference": pts_arr[:, :3] if (method == "free" and pts_arr.size) else None,
+            "reference": pts_arr[:, :3] if (method in ("free", "npc_free") and pts_arr.size) else None,
             "fits": extra.get("fits"),
             "aligned": extra.get("aligned"),
             "symmetry": extra.get("symmetry", 8),
             "table": extra.get("table") or [],
+            "pool": self._pending.get("pool"),          # the particles the rows refer to
         }
+        self._insp = ctx
         # A per-particle fit table is shown for every method — even if nothing was
         # pooled, so the user can see *why* (e.g. all rejected by the GoF gate).
         table = extra.get("table")
         if table:
-            self._show_fit_table(table, method, extra.get("min_gof"))
+            self._show_fit_table(table, method, extra.get("min_gof"), provenance=provenance,
+                                 ctx=ctx)
+        if provenance:
+            mods = provenance.get("module_sha256") or {}
+            self._state.log(
+                f"Particle average run record: {method} revision "
+                f"{provenance.get('algorithm_revision')}, app {provenance.get('app_version')}"
+                f"{' (frozen)' if provenance.get('frozen') else ''}, modules "
+                + ", ".join(f"{k} {str(v)[:10]}" for k, v in mods.items())
+                + " (full record in the result's metadata and beside a saved table).")
+            if provenance.get("summary_text"):
+                self._state.log(f"Particle average summary: {provenance['summary_text']}")
         pts = np.asarray(pts)
         if pts.ndim != 2 or pts.shape[0] == 0:
-            self._status.setText("No particles passed the average / GoF gate. "
-                                 "See the fit table; try widening bounds or lowering Min GoF.")
+            text = _nothing_pooled_text(method, table or [], extra.get("status"))
+            self._status.setText(text)
+            self._state.log(f"Particle average ({method}): {text}")
             return
         n_in = self._pending.get("n_in", len(self._particles))
         method = self._pending.get("method", "")
@@ -865,10 +1263,11 @@ class ParticleAverageWindow(QDialog):
                 log += f"  Multi-channel overlay: {', '.join(chan_data)}."
                 self._owner.add_particle_average_overlay(
                     chan_data, luts=luts, name=f"Particle avg [{n_in}p, {method}]",
-                    log_message=log)
+                    log_message=log, run_record=provenance)
             else:
                 self._owner.add_particle_average_dataset(
-                    pts[:, :3], name=f"Particle avg [{n_in}p, {method}]", log_message=log)
+                    pts[:, :3], name=f"Particle avg [{n_in}p, {method}]", log_message=log,
+                    run_record=provenance)
         except Exception as exc:                              # pragma: no cover - defensive
             self._status.setText(f"Average computed but display failed: {exc}")
             return
@@ -876,7 +1275,11 @@ class ParticleAverageWindow(QDialog):
             f"Averaged {n_in} particles · {pts.shape[0]:,} locs ({desc}). "
             "Opened render view (switch to 3-D for depth).")
 
-    def _show_fit_table(self, table, method, min_gof=None) -> None:
+    def _show_fit_table(self, table, method, min_gof=None, provenance=None, ctx=None) -> None:
+        """Open the run's table window. Its actions are bound to *ctx*, the run
+        that made it: an older window keeps acting on its own run's particles,
+        transforms and pool, whatever ran since."""
+        ctx = ctx if ctx is not None else getattr(self, "_insp", None)
         owner = self._owner if self._owner is not None else self
         if method == "geomfit":
             columns = GEOM_COLS
@@ -888,11 +1291,21 @@ class ParticleAverageWindow(QDialog):
                    f"convergence and GoF gates (min GoF {min_gof:g}).")
         else:
             columns = IMAGE_COLS
-            header = f"{len(table)} particle(s) aligned — {method}"
+            if table and all(r.get("aligned") is False for r in table):
+                header = (f"{len(table)} particle(s) — {method}: no reference could be "
+                          "learned, so none is aligned")
+            else:
+                header = f"{len(table)} particle(s) aligned — {method}"
             log = f"Particle fit table: {len(table)} particle(s) ({method})."
-        win = ParticleFitTableWindow(table, columns=columns, header=header, min_gof=min_gof,
-                                     on_show=self._show_particle, on_rebuild=self._rebuild_average,
-                                     owner=owner)
+        win = ParticleFitTableWindow(
+            table, columns=columns, header=header, min_gof=min_gof,
+            on_show=lambda idx: self._show_particle(idx, ctx=ctx),
+            on_rebuild=lambda sel: self._rebuild_average(sel, ctx=ctx),
+            owner=owner, provenance=provenance,
+            summary=(provenance or {}).get("summary_text"),
+            on_split_half=lambda sel: self._split_half(sel, ctx=ctx),
+            on_rerun=((lambda flags: self._rerun_with_verdicts(flags, ctx=ctx))
+                      if method in _IMAGE_METHODS else None))
         from minflux_viewer.ui.common.modeless import show_modeless
         show_modeless(win, owner)
         self._fit_table_win = win               # keep a reference
@@ -900,16 +1313,17 @@ class ParticleAverageWindow(QDialog):
                         "inspect its point cloud + fitted model; double-click its "
                         "Accepted cell to accept/reject that particle by hand.")
 
-    def _show_particle(self, idx: int) -> None:
-        """Open the per-particle inspector (point cloud + fitted model) for row *idx*."""
-        ctx = getattr(self, "_insp", None)
+    def _show_particle(self, idx: int, ctx: dict | None = None) -> None:
+        """Open the per-particle inspector (point cloud + fitted model) for row
+        *idx* of the run *ctx* (default: the latest run)."""
+        ctx = ctx if ctx is not None else getattr(self, "_insp", None)
         if not ctx:
             return
         from minflux_viewer.ui.analysis.particle_inspector import ParticleInspectorWindow
         from minflux_viewer.ui.common.modeless import show_modeless
         method = ctx["method"]
         try:
-            if method in ("free", "template"):
+            if method in _IMAGE_METHODS:
                 parts = ctx["particles"]
                 if not (0 <= idx < len(parts)):
                     return
@@ -921,7 +1335,7 @@ class ParticleAverageWindow(QDialog):
                 if method == "template" and ctx.get("geom"):
                     key, params = ctx["geom"]
                     model_pts, model_curves = pa.geometry_outline(key, params)
-                elif method == "free" and ctx.get("reference") is not None:
+                elif method in ("free", "npc_free") and ctx.get("reference") is not None:
                     model_pts = _decimate(ctx["reference"], 6000)     # pooled average as reference
                 win = ParticleInspectorWindow(
                     title=f"Particle {idx + 1} — {method}", cloud=aligned,
@@ -956,20 +1370,221 @@ class ParticleAverageWindow(QDialog):
             return
         show_modeless(win, self._owner if self._owner is not None else self)
 
-    def _rebuild_average(self, selected: list) -> None:
+    def _split_half(self, selected: list, ctx: dict | None = None) -> None:
+        """Split-half check over the accepted particles (*selected*, original
+        indices) of the run *ctx* (default: the latest run): two halves of whole
+        independent groups, averaged separately, shown
+        as a two-channel overlay with their image agreement (and, for the model
+        fit, each half's medians). For the fixed-reference methods (model fit,
+        template) the existing per-particle alignments are re-pooled; the
+        learned-reference methods are re-run on each half and half B is then
+        registered onto half A. Everything comes from that run's snapshot."""
+        ctx = ctx if ctx is not None else getattr(self, "_insp", None)
+        if not ctx:
+            return
+        method = ctx["method"]
+        table = ctx.get("table") or []
+        chosen = set(int(i) for i in selected)
+        rows = [dict(r, accepted=(i in chosen)) for i, r in enumerate(table)]
+        halves = pstats.split_halves(rows, seed=0)
+        if not halves["available"]:
+            msg = f"Split-half check unavailable: {halves['reason']}."
+            self._status.setText(msg)
+            self._state.log(msg)
+            return
+        a, b = halves["a"], halves["b"]
+        prov = ctx.get("provenance") or {}
+        settings = prov.get("settings") or {}
+        box = float(settings.get("box_nm", pa.DEFAULT_BOX_NM))
+        px = float(settings.get("pixel_nm", pa.DEFAULT_PIXEL_NM))
+        sigma = float(settings.get("sigma_nm") or px)
+        info = {"seed": halves["seed"], "n_groups": halves["n_groups"], "method": method,
+                "from_run": ctx.get("run_id"),
+                "half_a": [i + 1 for i in a], "half_b": [i + 1 for i in b]}
+        if method == "geomfit":
+            aligned = ctx.get("aligned") or []
+
+            def pool(idx):
+                arrs = [np.asarray(aligned[i], float)[:, :3] for i in idx
+                        if i < len(aligned) and aligned[i] is not None]
+                return np.vstack(arrs) if arrs else np.empty((0, 3))
+
+            for key, half in (("a", a), ("b", b)):
+                for col in ("diameter", "inter"):
+                    vals = [float(table[i][col]) for i in half if np.isfinite(table[i].get(col, np.nan))]
+                    info[f"median_{col}_{key}"] = float(np.median(vals)) if vals else float("nan")
+            self._finish_split_half(pool(a), pool(b), info, box, px, sigma, prov)
+            return
+        parts = ctx.get("particles") or []
+        if method == "template":
+            mats = ctx.get("ptransforms") or []
+            A = pa.pool_transformed([parts[i] for i in a], [mats[i] for i in a])
+            B = pa.pool_transformed([parts[i] for i in b], [mats[i] for i in b])
+            self._finish_split_half(A, B, info, box, px, sigma, prov)
+            return
+        if self._task is not None:
+            self._status.setText("An averaging is running; try the split-half check afterwards.")
+            return
+        keys = ("box_nm", "pixel_nm", "n_angles", "sigma_nm", "correct_tilt", "tilt_axis",
+                "ring_options", "max_shift_nm", "n_iter", "tol", "reference_symmetry",
+                "rotation_period_deg")
+        kw = {k: settings[k] for k in keys if settings.get(k) is not None}
+        period = float(kw.get("rotation_period_deg", 360.0))
+        half_a, half_b = [parts[i] for i in a], [parts[i] for i in b]
+        reg_angles = 72                                      # register_onto's search
+        # Admission before submission: both halves' inputs and pooled results
+        # (half A is kept while half B runs), each half's concurrent angle stacks,
+        # and the registration of half B's pooled points onto half A.
+        from minflux_viewer.core.job_resources import JOB_RESOURCES, ResourceAdmissionError
+
+        sizes = [int(np.asarray(p).shape[0]) for p in half_a + half_b]
+        n_b = sum(int(np.asarray(p).shape[0]) for p in half_b)
+        estimate = (_image_job_bytes(sum(np.asarray(p).nbytes for p in half_a + half_b),
+                                     box_nm=box, pixel_nm=px,
+                                     n_angles=int(kw.get("n_angles", pa.DEFAULT_N_ANGLES)),
+                                     n_particles=max(len(half_a), len(half_b)),
+                                     peak_points=max(sizes, default=0))
+                    + _image_job_bytes(0, box_nm=box, pixel_nm=px, n_angles=reg_angles,
+                                       n_particles=1, peak_points=n_b))
+        try:
+            lease = JOB_RESOURCES.acquire(estimate)
+        except ResourceAdmissionError as exc:
+            msg = f"Split-half check not started: {exc}"
+            self._status.setText(msg)
+            self._state.log(msg)
+            return
+
+        def compute(progress):
+            # Each half is exactly its accepted particles: a hand verdict that
+            # overrode an NPC check holds here too.
+            ra = pa.average_template_free(half_a, override_qc=range(len(half_a)), **kw)
+            progress(1, 2)
+            rb = pa.average_template_free(half_b, override_qc=range(len(half_b)), **kw)
+            progress(2, 2)
+            ref, moved, reg = pstats.register_onto(ra["points"], rb["points"], box_nm=box,
+                                               pixel_nm=px, sigma_nm=sigma, n_angles=reg_angles,
+                                               rotation_period_deg=period)
+            return ref, "split-half", {"half_b": moved, "registration": reg}
+
+        def done(result):
+            self._task = None
+            self._run_btn.setEnabled(True)
+            ref, _desc, extra = result
+            self._finish_split_half(ref, extra["half_b"],
+                                    {**info, "registration_b_onto_a": extra["registration"]},
+                                    box, px, sigma, prov)
+
+        def failed(msg):
+            self._task = None
+            self._run_btn.setEnabled(True)
+            self._status.setText(f"Split-half check failed: {msg}")
+
+        task = _AverageTask(compute, description="Particle average split-half check",
+                            resource_lease=lease)
+        task.signals.done.connect(done)
+        task.signals.failed.connect(failed)
+        task.signals.cancelled.connect(lambda: failed("cancelled"))
+        task.signals.finished.connect(lambda _task=task: detach_task_signals(_task))
+        self._task = task
+        self._run_btn.setEnabled(False)
+        self._status.setText("Split-half check: averaging each half…")
+        from minflux_viewer.ui.common.background_tasks import shared_thread_pool
+
+        shared_thread_pool("particle-average").start(task)
+
+    def _finish_split_half(self, A, B, info, box, px, sigma, prov) -> None:
+        """Report the two half averages and open them as an overlay."""
+        A, B = np.asarray(A, float), np.asarray(B, float)
+        if A.ndim != 2 or B.ndim != 2 or not A.shape[0] or not B.shape[0]:
+            self._status.setText("Split-half check: a half produced no localizations.")
+            return
+        r = pstats.image_agreement(A, B, box_nm=box, pixel_nm=px, sigma_nm=sigma)
+        info["image_agreement"] = r
+        text = (f"Split-half check ({info['n_groups']} overlap groups; halves of "
+                f"{len(info['half_a'])} and {len(info['half_b'])} particles): image agreement "
+                f"r = {r:.3f} (descriptive, not a resolution certificate)")
+        if "median_diameter_a" in info:
+            text += (f"; median diameter {info['median_diameter_a']:.1f} / "
+                     f"{info['median_diameter_b']:.1f} nm, inter-ring "
+                     f"{info['median_inter_a']:.1f} / {info['median_inter_b']:.1f} nm")
+        self._state.log(text + ".")
+        self._status.setText(text + ".")
+        if self._owner is not None and hasattr(self._owner, "add_particle_average_overlay"):
+            record = {**prov, "split_half": pa.json_ready(info)} if prov else None
+            try:
+                self._owner.add_particle_average_overlay(
+                    {"half A": A, "half B": B}, luts={},
+                    name=f"Particle avg split-half [{info.get('method', '')}]",
+                    log_message=None, run_record=record)
+            except Exception as exc:                                  # pragma: no cover - defensive
+                self._status.setText(f"Split-half computed but display failed: {exc}")
+
+    def _rerun_with_verdicts(self, flags: list, ctx: dict | None = None) -> None:
+        """Run the method of the run *ctx* (the table's own; default: the latest
+        run) again with the table's **whole** Accepted column (image methods).
+
+        * Every accepted row takes part, even where an NPC check would keep it
+          out (``override_qc``; its flags say so).
+        * Every rejected row stays out -- rejected by hand, by the filter, or by
+          the run itself, including a row that had no usable point -- even
+          where the current settings would accept it (a larger box can make
+          such a particle usable).
+        * Hard exclusions hold whatever the column says: the averager still
+          checks every particle for a usable point under the current settings,
+          and the worker still excludes verified duplicates.
+
+        The full selection is sent, not the change against the table's run, so
+        a repeated re-run keeps every earlier verdict. The dialog's current
+        settings are used. Refused unless the particle list is still the one
+        that run used (same objects) and the method is the same."""
+        ctx = ctx if ctx is not None else getattr(self, "_insp", None)
+        if not ctx or ctx.get("method") not in _IMAGE_METHODS:
+            return
+        if self._task is not None:
+            self._status.setText("An averaging is running; re-run with the verdicts afterwards.")
+            return
+        pool = ctx.get("pool") or []
+        if len(pool) != len(self._particles) or any(a is not b for a, b in zip(pool, self._particles)):
+            self._status.setText("The particle list changed since this table was made; its "
+                                 "verdicts no longer apply. Run the average again instead.")
+            return
+        method = ctx["method"]
+        if self._method.currentData() != method:
+            self._status.setText(f"The table is from the '{method}' method; select it again to "
+                                 "re-run with the table's verdicts.")
+            return
+        table = ctx.get("table") or []
+        flags = [bool(f) for f in flags]
+        if len(flags) != len(table):
+            return
+        accept = [i for i, ok in enumerate(flags) if ok]
+        # Every rejected row, whatever its earlier validity: usability depends
+        # on the current settings, so an earlier verdict must not lapse with it.
+        reject = {i: _table_reason(table[i]) for i, ok in enumerate(flags) if not ok}
+        self._state.log(f"Particle average ({method}): re-run with the fit table's verdicts "
+                        f"({len(accept)} accepted, {len(flags) - len(accept)} kept out).")
+        self._start_run({"accept": accept, "reject": reject, "from_run": ctx.get("run_id")})
+
+    def _rebuild_average(self, selected: list, ctx: dict | None = None) -> None:
         """Re-pool only the accepted particles (fit verdict + filter + any hand-set
-        ones) into a new averaged view. Cheap: it re-applies the already-computed
-        per-particle transforms (image) / stacks the cached aligned points
-        (geometry fit) — no re-fit."""
-        ctx = getattr(self, "_insp", None)
+        ones) of the run *ctx* (the table's own; default: the latest run) into a
+        new averaged view. Cheap: it re-applies that run's per-particle
+        transforms (image) / stacks its cached aligned points (geometry fit) —
+        no re-fit. A particle without an alignment in the run (no reference was
+        learned) cannot be re-pooled and is reported."""
+        ctx = ctx if ctx is not None else getattr(self, "_insp", None)
         if not ctx or not selected:
             self._status.setText("No accepted particles to rebuild the average.")
             return
         method = ctx["method"]
+        unaligned: list = []
         try:
-            if method in ("free", "template"):
+            if method in _IMAGE_METHODS:
                 parts = ctx.get("particles") or []
                 mats = ctx.get("ptransforms") or []
+                unaligned = [i for i in selected if i >= len(mats) or mats[i] is None]
+                skip = set(unaligned)
+                selected = [i for i in selected if i not in skip]
                 sub_p = [parts[i] for i in selected if i < len(parts)]
                 sub_m = [mats[i] for i in selected if i < len(mats)]
                 pooled = pa.pool_transformed(sub_p, sub_m) if (sub_m and sub_p) else np.empty((0, 3))
@@ -983,17 +1598,28 @@ class ParticleAverageWindow(QDialog):
             self._status.setText(f"Rebuild failed: {exc}")
             return
         pooled = np.asarray(pooled)
+        no_alignment = (f"{len(unaligned)} accepted particle(s) have no alignment in this run "
+                        "(no reference could be learned); use 'Re-run with these verdicts'"
+                        if unaligned else "")
         if pooled.ndim != 2 or pooled.shape[0] == 0:
-            self._status.setText("The selection produced no localizations to average.")
+            self._status.setText(f"The selection produced no localizations to average"
+                                 f"{': ' + no_alignment if no_alignment else ''}.")
             return
         if self._owner is None or not hasattr(self._owner, "add_particle_average_dataset"):
             return
         k, n = len(selected), len(ctx.get("table") or [])
         name = f"Particle avg [{k}/{n} accepted, {method}]"
         log = (f"Rebuilt particle average from {k}/{n} accepted particle(s) ({method}): "
-               f"{pooled.shape[0]:,} localization(s).")
+               f"{pooled.shape[0]:,} localization(s)"
+               f"{'; ' + no_alignment + ' (left out)' if no_alignment else ''}.")
+        prov = ctx.get("provenance")
+        rebuild = {"accepted_particles": [int(i) + 1 for i in selected]}
+        if unaligned:
+            rebuild["left_out_without_alignment"] = [int(i) + 1 for i in unaligned]
+        record = {**prov, "rebuild": rebuild} if prov else None
         try:
-            self._owner.add_particle_average_dataset(pooled[:, :3], name=name, log_message=log)
+            self._owner.add_particle_average_dataset(pooled[:, :3], name=name, log_message=log,
+                                                     run_record=record)
         except Exception as exc:                                      # pragma: no cover - defensive
             self._status.setText(f"Rebuilt average but display failed: {exc}")
             return
@@ -1101,7 +1727,9 @@ class ParticleLoadDialog(QDialog):
         hint = QLabel("Select one or more particle-set files to pool all their "
                       "particles at once. A data + ROI pair instead crops + re-zeroes "
                       "particles from the box ROIs in the .json (e.g. detected NPCs) — "
-                      "the dataset need not be open.")
+                      "the dataset (.msr, .mat, .npy or a table) need not be open. "
+                      "Every particle records which acquisition and rows it came from, "
+                      "so particles that share localizations are recognised later.")
         hint.setStyleSheet("color:#888;")
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -1137,7 +1765,7 @@ class ParticleLoadDialog(QDialog):
         if "ROI" in label:
             filt = "ROI set (*.json);;All files (*)"
         else:
-            filt = "MINFLUX data (*.mat *.npy *.csv *.tsv *.txt);;All files (*)"
+            filt = "MINFLUX data (*.msr *.mat *.npy *.csv *.tsv *.txt);;All files (*)"
         path, _ = QFileDialog.getOpenFileName(self, "Select file", "", filt)
         if path:
             edit.setText(path)
@@ -1179,8 +1807,18 @@ IMAGE_COLS = [
     ("Angle (°)", "angle", "{:.1f}"),
     ("dx (nm)", "dx", "{:.1f}"),
     ("dy (nm)", "dy", "{:.1f}"),
+    ("Shift (nm)", "shift_nm", "{:.1f}"),
+    ("At limit", "at_limit", "{}"),
     ("Tilt (°)", "tilt", "{:.1f}"),
+    ("Ring R (nm)", "ring_radius", "{:.1f}"),
+    ("Ring sep. (nm)", "ring_sep", "{:.1f}"),
     ("Score", "score", "{:.3f}"),
+    ("QC", "qc", "{}"),
+    ("Flags", "flags", "{}"),
+    ("Overlap", "overlap", "{}"),
+    ("Shared (%)", "shared_pct", "{:.0f}"),
+    ("Overlaps", "overlaps", "{}"),
+    ("Group", "group", "{:d}"),
     ("Accepted", "accepted", None),
 ]
 GEOM_COLS = [
@@ -1194,10 +1832,27 @@ GEOM_COLS = [
     ("GoF (R²)", "gof", "{:.3f}"),
     ("RMSE (nm)", "rmse", "{:.2f}"),
     ("Converged", "converged", "{}"),
+    ("At bound", "at_bound", "{}"),
+    ("Start", "start", "{}"),
     ("Optimizer status", "optimizer_message", "{}"),
     ("Evaluations", "nfev", "{:d}"),
+    ("SE diameter (nm)", "se_diameter", "{:.1f}"),
+    ("SE inter-ring (nm)", "se_inter", "{:.1f}"),
+    ("SE note", "se_note", "{}"),
+    ("Ambiguous", "ambiguous", "{}"),
+    ("Alt ΔNLL (nats)", "alt_dnll", "{:.2f}"),
+    ("Alt diameter (nm)", "alt_diameter", "{:.1f}"),
+    ("Alt inter-ring (nm)", "alt_inter", "{:.1f}"),
+    ("QC", "qc", "{}"),
+    ("Overlap", "overlap", "{}"),
+    ("Shared (%)", "shared_pct", "{:.0f}"),
+    ("Overlaps", "overlaps", "{}"),
+    ("Group", "group", "{:d}"),
     ("Accepted", "accepted", None),
 ]
+#: Text columns: shown and saved, but not offered to the numeric range filter.
+_TEXT_COLS = ("optimizer_message", "at_bound", "start", "qc", "overlap", "overlaps",
+              "ambiguous", "at_limit", "flags", "se_note")
 
 
 class _SortItem(QTableWidgetItem):
@@ -1227,12 +1882,18 @@ class ParticleFitTableWindow(QWidget):
     cell**, which is an explicit per-particle verdict overriding both. Toggling a
     row back to what the fit + filter already imply drops the manual verdict, so
     it follows the filter again. What the column shows is what *Save CSV* writes
-    and what *Rebuild average* pools."""
+    and what *Rebuild average* pools; *Re-run with these verdicts* (image
+    methods, ``on_rerun(flags)``) runs the method again with it, so the
+    particles accepted by hand also shape a learned reference."""
 
     def __init__(self, table, *, columns=None, header=None, min_gof=None,
-                 on_show=None, on_rebuild=None, owner=None) -> None:
+                 on_show=None, on_rebuild=None, owner=None, provenance=None, summary=None,
+                 on_split_half=None, on_rerun=None) -> None:
         super().__init__(None)
         self._rows = list(table)
+        self._provenance = provenance           # run record, written beside a saved CSV
+        self._on_split_half = on_split_half     # (accepted original indices) -> None
+        self._on_rerun = on_rerun               # (effective verdict per row) -> None
         self._columns = list(columns) if columns else GEOM_COLS
         self._on_show = on_show
         self._on_rebuild = on_rebuild
@@ -1263,6 +1924,13 @@ class ParticleFitTableWindow(QWidget):
         self._pass_label = QLabel("")
         self._pass_label.setStyleSheet("font-weight:bold; color:#1a7;")
         root.addWidget(self._pass_label)
+        # Run summary (+ the model fit's population statistics), as computed for
+        # the run's own verdicts; selectable so it can be copied.
+        self._summary_label = QLabel(summary or "")
+        self._summary_label.setWordWrap(True)
+        self._summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._summary_label.setVisible(bool(summary))
+        root.addWidget(self._summary_label)
 
         self._tbl = QTableWidget(len(self._rows), len(self._columns))
         self._tbl.setHorizontalHeaderLabels([c[0] for c in self._columns])
@@ -1277,7 +1945,7 @@ class ParticleFitTableWindow(QWidget):
 
         # histogram + interactive range filter over the numeric fit columns
         self._filter_cols = [(label, key) for (label, key, _f) in self._columns
-                             if key not in ("accepted", "optimizer_message", self._columns[0][1])]
+                             if key not in ("accepted", self._columns[0][1], *_TEXT_COLS)]
         if self._filter_cols:
             root.addWidget(self._build_filter_panel())
 
@@ -1296,6 +1964,30 @@ class ParticleFitTableWindow(QWidget):
             show = QPushButton("Show selected particle")
             show.clicked.connect(self._activate)
             btns.addWidget(show)
+        if self._on_split_half is not None:
+            split = QPushButton("Split-half check")
+            split.setToolTip(
+                "Divide the accepted particles into two halves of whole overlap groups "
+                "(particles that share localizations stay together) and average each "
+                "half on its own: an overlay of the two half averages, their image "
+                "agreement and (model fit) their medians. Descriptive, not a "
+                "resolution certificate; unavailable with too few groups.")
+            split.clicked.connect(
+                lambda: self._on_split_half([i for i, ok in enumerate(self.accepted_flags())
+                                             if ok]))
+            btns.addWidget(split)
+        if self._on_rerun is not None:
+            rerun = QPushButton("Re-run with these verdicts")
+            rerun.setToolTip(
+                "Run this table's method again (with the dialog's current settings) on "
+                "the Accepted column exactly as shown: every accepted particle takes part, "
+                "even where an NPC check would keep it out (its flags say so), and every "
+                "rejected one stays out, even where the current settings would accept it. "
+                "Unlike 'Rebuild average', a learned reference is learned again, from "
+                "exactly these particles. Particles without a usable point, and "
+                "duplicates, always stay out. Refused once the particle list has changed.")
+            rerun.clicked.connect(lambda: self._on_rerun(self.accepted_flags()))
+            btns.addWidget(rerun)
         btns.addStretch(1)
         close = QPushButton("Close")
         close.clicked.connect(self.close)
@@ -1362,6 +2054,9 @@ class ParticleFitTableWindow(QWidget):
             why = "excluded by the filter"
         else:
             why = "accepted by the fit"
+        if self._rows[orig].get("aligned") is False:
+            why += ("; no alignment in this run (no reference could be learned) — accept it "
+                    "here and use 'Re-run with these verdicts'")
         return f"{why} — double-click to accept/reject this particle"
 
     def _apply_accepted(self) -> None:
@@ -1459,7 +2154,13 @@ class ParticleFitTableWindow(QWidget):
             return
         if not path.lower().endswith(".csv"):
             path += ".csv"
+        self.write_csv(path)
+
+    def write_csv(self, path) -> None:
+        """The table as shown (effective Accepted column) to *path*, and the run
+        record, when there is one, to ``<path>.run.json`` beside it."""
         import csv
+        import json
         keys = [c[1] for c in self._columns]
         flags = self.accepted_flags()              # filter + hand-set verdicts included
         with open(path, "w", newline="", encoding="utf-8") as f:
@@ -1467,6 +2168,11 @@ class ParticleFitTableWindow(QWidget):
             writer.writerow([c[0] for c in self._columns])
             for i, row in enumerate(self._rows):
                 writer.writerow([flags[i] if k == "accepted" else row.get(k) for k in keys])
+        if self._provenance:
+            record = {**self._provenance,
+                      "table_accepted": [i + 1 for i, ok in enumerate(flags) if ok]}
+            Path(f"{path}.run.json").write_text(
+                json.dumps(pa.json_ready(record), indent=1) + "\n", encoding="utf-8")
 
     # ------------------------------------------------- histogram / range filter
     def _build_filter_panel(self):

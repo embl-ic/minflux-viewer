@@ -24,23 +24,34 @@ Two coordinate frames are stored (design rule 5 — raw / view kept separate):
 Per-localization attributes (``efo``, ``cfr``, ``dcr``, ``eco``, …) are an open
 set of extra columns; particles from different datasets are unioned (missing
 columns filled with NaN). Pure / Qt-free / unit-testable.
+
+**Observation identity** (version 2): ``source_row`` is each localization's row
+in the dataset it was cropped from, and ``/particles/source_identity`` holds the
+JSON identity of that dataset (raw-content fingerprint, Imspector dataset id,
+acquisition date, file name, row count; see
+:func:`~minflux_viewer.core.particle_extract.source_identity`). Together they say
+whether two particles share observations, which a display name cannot. A
+version-1 file has neither; its particles load with ``source_row=None`` and no
+identity, and their overlap is unknown, not "none".
 """
 
 from __future__ import annotations
 
 import datetime as _dt
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 PARTICLE_SET_MARKER = "minflux_particle_set"
-PARTICLE_SET_VERSION = 1
+#: 2: ``source_row`` column + per-particle ``source_identity``. Version-1 files load.
+PARTICLE_SET_VERSION = 2
 
 #: column names that are stored explicitly, not as generic per-loc attributes.
 _RESERVED_COLUMNS = {
     "particle_id", "xnm", "ynm", "znm",
-    "loc_x", "loc_y", "loc_z", "tid", "unit_id",
+    "loc_x", "loc_y", "loc_z", "tid", "unit_id", "source_row",
 }
 
 
@@ -61,6 +72,9 @@ class ParticleData:
     source: str = ""                        # source dataset name
     roi_name: str = ""                      # source ROI name
     meta: dict = field(default_factory=dict)  # rezero_offset, z_scaling_factor, z_scale, …
+    #: (M,) row of each localization in the source dataset (observation identity;
+    #: meaningful together with ``meta["source_identity"]``), or None when unknown.
+    source_row: np.ndarray | None = None
 
     @property
     def n_locs(self) -> int:
@@ -127,6 +141,10 @@ def save_particle_set(
     tid = _stack(lambda p: p.tid, 1, dtype=np.float64).ravel() if has_tid else None
     has_unit = any(p.unit_id is not None for p in particles)
     unit = _stack(lambda p: p.unit_id, 1, fill=0, dtype=np.int32).ravel() if has_unit else None
+    # Observation identity is written in both content modes: without it a reloaded
+    # set could not be recognised as the same observations. -1 = unknown.
+    has_rows = any(p.source_row is not None for p in particles)
+    rows = _stack(lambda p: p.source_row, 1, fill=-1, dtype=np.int64).ravel() if has_rows else None
 
     attr_keys: list[str] = []
     if content == "all":
@@ -161,6 +179,8 @@ def save_particle_set(
             loc_g.create_dataset("tid", data=tid, **comp)
         if unit is not None:
             loc_g.create_dataset("unit_id", data=unit, **comp)
+        if rows is not None:
+            loc_g.create_dataset("source_row", data=rows, **comp)
         for k in attr_keys:
             col = _stack(lambda p, _k=k: (p.attrs or {}).get(_k), 1, dtype=np.float64).ravel()
             loc_g.create_dataset(k, data=col, **comp)
@@ -186,6 +206,10 @@ def save_particle_set(
                 tform[i] = np.asarray(tf, dtype=float).reshape(4, 4)
         part_g.create_dataset("rezero_offset", data=rezero)
         part_g.create_dataset("transform_4x4", data=tform)
+        part_g.create_dataset(
+            "source_identity", dtype=str_dt,
+            data=np.array([json.dumps(p.meta.get("source_identity") or {}, sort_keys=True)
+                           for p in particles], dtype=object))
     return path
 
 
@@ -206,6 +230,7 @@ def load_particle_set(path: str | Path) -> list[ParticleData]:
             if has_raw else None
         tid = np.asarray(loc["tid"][:]) if "tid" in loc else None
         unit = np.asarray(loc["unit_id"][:]) if "unit_id" in loc else None
+        rows = np.asarray(loc["source_row"][:], dtype=np.int64) if "source_row" in loc else None
         attr_keys = [k for k in loc.keys() if k not in _RESERVED_COLUMNS]
         attr_all = {k: np.asarray(loc[k][:]) for k in attr_keys}
 
@@ -217,6 +242,7 @@ def load_particle_set(path: str | Path) -> list[ParticleData]:
         z_scale = np.asarray(part["z_scale"][:]) if "z_scale" in part else np.ones(K)
         rezero = np.asarray(part["rezero_offset"][:]) if "rezero_offset" in part else None
         tform = np.asarray(part["transform_4x4"][:]) if "transform_4x4" in part else None
+        idents = _str_list(part["source_identity"][:]) if "source_identity" in part else [""] * K
 
     out: list[ParticleData] = []
     for i in range(K):
@@ -225,6 +251,10 @@ def load_particle_set(path: str | Path) -> list[ParticleData]:
         if tid is not None:
             seg = tid[m]
             p_tid = None if seg.size and np.all(np.isnan(seg)) else seg
+        p_rows = None
+        if rows is not None:
+            seg_rows = rows[m]
+            p_rows = None if (seg_rows.size == 0 or np.any(seg_rows < 0)) else seg_rows
         meta = {
             "z_scaling_factor": float(z_scaling_factor[i]) if i < len(z_scaling_factor) else 1.0,
             "z_scale": float(z_scale[i]) if i < len(z_scale) else 1.0,
@@ -234,6 +264,9 @@ def load_particle_set(path: str | Path) -> list[ParticleData]:
             meta["rezero_offset"] = rezero[i].tolist()
         if tform is not None and i < len(tform):
             meta["transform_4x4"] = tform[i]
+        ident = _identity_from_json(idents[i] if i < len(idents) else "")
+        if ident:
+            meta["source_identity"] = ident
         out.append(ParticleData(
             points=xyz[m],
             tid=p_tid,
@@ -243,8 +276,20 @@ def load_particle_set(path: str | Path) -> list[ParticleData]:
             source=sources[i] if i < len(sources) else "",
             roi_name=roi_names[i] if i < len(roi_names) else "",
             meta=meta,
+            source_row=p_rows,
         ))
     return out
+
+
+def _identity_from_json(text: str) -> dict:
+    """A stored source identity, or {} when absent. A malformed entry is a
+    format error, not an unknown identity, so it is not swallowed."""
+    if not text:
+        return {}
+    value = json.loads(text)
+    if not isinstance(value, dict):
+        raise ValueError(f"source_identity must be a JSON object, got {type(value).__name__}")
+    return value
 
 
 def _str_list(arr) -> list[str]:

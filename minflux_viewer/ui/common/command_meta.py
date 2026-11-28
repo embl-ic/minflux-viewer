@@ -382,11 +382,15 @@ COMMAND_META: dict[str, CommandMeta] = {
                               ("particle average", "averaging", "template", "npc", "super particle", "locmofit", "fusion"),
                               "Particle averaging (template-free / template / NPC model fit) of collected particles.",
                               "analysis",
-                              params=(ParamMeta("method", "choice", "free", "", "free | template | geomfit"),
+                              params=(ParamMeta("method", "choice", "free", "", "free | template | npc_free (NPC-assisted, 8-fold reference) | geomfit"),
                                       ParamMeta("box_nm", "nm", 150.0, "nm", "average box"),
                                       ParamMeta("pixel_nm", "nm", 3.0, "nm", "alignment pixel"),
                                       ParamMeta("n_angles", "int", 36, "", "rotation search steps"),
-                                      ParamMeta("correct_tilt", "bool", False, "", "PCA axial-tilt correction")),
+                                      ParamMeta("correct_tilt", "bool", False, "", "axial-tilt correction"),
+                                      ParamMeta("tilt_axis", "choice", "plane", "",
+                                                "plane (PCA normal) | ring (NPC double-ring axis + midplane)"),
+                                      ParamMeta("max_shift_nm", "nm", 20.0, "nm",
+                                                "max shift from the ring centre (ring axis only; 0 = no limit)")),
                               inputs=("collected particles",), outputs=("averaged super-particle dataset",), gui_class=GuiClass.GUI_RESULT),
 
     # ---- Analyze › Tracking ---------------------------------------------------

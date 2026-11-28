@@ -64,6 +64,75 @@ def _raw_loc_m(ds, n: int) -> np.ndarray | None:
     return None
 
 
+#: What ``source_identity()["fingerprint"]`` digests; recorded with it so a
+#: later change of definition can never make two digests look comparable.
+FINGERPRINT_KIND = "raw-store-sha256-v1"
+
+
+def _raw_content_sha256(ds) -> str:
+    """SHA-256 of the dataset's raw localization store (``mfx_raw``; its
+    attribute columns when it has none): every column's name, dtype, shape and
+    bytes, in name order. Hashes the stored arrays directly (~0.2 s for 4 M
+    raw rows), so it is cheap enough to run on every collection."""
+    import hashlib
+
+    raw = getattr(ds, "mfx_raw", None)
+    store = raw if raw is not None and len(raw) else getattr(ds, "attr", None)
+    if store is None:
+        raise ValueError("dataset has no localization store")
+    h = hashlib.sha256()
+    for key in sorted(str(k) for k in store.keys()):
+        arr = np.ascontiguousarray(np.asarray(store.get(key)))
+        if arr.dtype.hasobject:
+            raise TypeError(f"column {key!r} holds Python objects")
+        h.update(f"{key}|{arr.dtype.str}|{arr.shape}\n".encode())
+        h.update(arr.view(np.uint8).ravel().data if arr.size else b"")
+    return h.hexdigest()
+
+
+def source_identity(ds) -> dict:
+    """Durable identity of the dataset particles are cropped from.
+
+    A display name is not an identity (two files can share one, and the same
+    acquisition can be renamed or loaded twice), so this records what the data
+    say about themselves:
+
+    * ``fingerprint`` -- the SHA-256 of the dataset's raw localization store
+      (:data:`FINGERPRINT_KIND`): the same data give the same value whatever the
+      file is called or how often it is loaded; ``""`` with
+      ``fingerprint_error`` when it cannot be computed;
+    * ``row_view`` + ``n_rows`` -- the raw selection the dataset's rows
+      materialize (iteration mode, valid-only) and how many rows that gives.
+      Row numbers of two particles are comparable only when fingerprint, view
+      and row count all agree;
+    * ``msr_dataset_did`` / ``acquisition_date`` -- the dataset's own Imspector
+      id and acquisition time (``""`` when absent; recipe-copied values do not
+      count), which tell different acquisitions apart even when rows cannot be
+      compared;
+    * ``data_file`` -- the file name, for people (never used to match).
+    """
+    from .loader_raw_access import attr_materialized_selection
+    from .metadata_match import MATCH_ACQUISITION, MATCH_DID, intrinsic_identity
+
+    coords = display_coords(ds)
+    ident = intrinsic_identity(ds)
+    itr_sel, vld_only = attr_materialized_selection(ds)
+    file_info = getattr(ds, "file", None)
+    data_file = str(getattr(file_info, "name", "") or getattr(ds, "name", "") or "")
+    out = {"fingerprint": "", "fingerprint_kind": FINGERPRINT_KIND,
+           "row_view": [str(itr_sel), bool(vld_only)],
+           "n_rows": int(coords.shape[0]) if coords.ndim == 2 else 0,
+           "msr_dataset_did": ident.get(MATCH_DID, ""),
+           "acquisition_date": ident.get(MATCH_ACQUISITION, ""),
+           "data_file": Path(data_file).name}
+    try:
+        out["fingerprint"] = _raw_content_sha256(ds)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        # Reported, not hidden: the overlap check then says "unknown" for it.
+        out["fingerprint_error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
 def _capturable_attr_names(ds) -> list[str]:
     """Per-localization attribute names available on *ds* (raw + derived)."""
     names: list[str] = []
@@ -100,17 +169,22 @@ def extract_particles(
     *,
     capture_attrs: bool = True,
     min_locs: int = MIN_LOCS_PER_PARTICLE,
+    identity: dict | None = None,
 ) -> list[ParticleData]:
     """Crop + re-zero each rectangle ROI in *records* into a :class:`ParticleData`.
 
     Non-rectangle ROIs and ROIs with fewer than *min_locs* localizations are
     skipped. ``capture_attrs`` controls whether every per-loc attribute is
     captured (the raw metres localization is always captured when available).
+    Every particle records its localizations' rows (``source_row``) and the
+    dataset's :func:`source_identity` (pass *identity* when it is already
+    known, e.g. one ROI at a time from the same dataset).
     """
     coords = display_coords(ds)
     n = int(coords.shape[0]) if coords.ndim == 2 else 0
     if n == 0:
         return []
+    ident = dict(identity) if identity is not None else source_identity(ds)
 
     fmask = np.asarray(getattr(ds, "filter_mask", np.ones(n, bool)), dtype=bool)
     if fmask.shape[0] != n:
@@ -178,6 +252,7 @@ def extract_particles(
             "z_scaling_factor": z_scaling_factor,
             "z_scale": 1.0,
             "source_version": str(src_ver),
+            "source_identity": dict(ident),
         }
         if transform_mat4 is not None:
             meta["transform_4x4"] = transform_mat4
@@ -191,6 +266,7 @@ def extract_particles(
             source=src_name,
             roi_name=getattr(rec, "name", ""),
             meta=meta,
+            source_row=np.flatnonzero(mask).astype(np.int64),
         ))
     return out
 

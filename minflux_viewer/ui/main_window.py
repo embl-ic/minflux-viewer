@@ -1146,15 +1146,15 @@ class MainWindow(QMainWindow):
         from minflux_viewer.ui.controllers import roi_command_controller as controller
         return controller.add_polygon_rois(self, idx, polygons, name_prefix=name_prefix, source=source, stroke_color=stroke_color, names=names, log_message=log_message)
 
-    def add_particle_average_dataset(self, points_xyz_nm, *, name: str, log_message: str | None=None) -> int | None:
+    def add_particle_average_dataset(self, points_xyz_nm, *, name: str, log_message: str | None=None, run_record: dict | None=None) -> int | None:
         "Build a dataset from an averaged particle's pooled localizations"
         from minflux_viewer.ui.controllers import roi_command_controller as controller
-        return controller.add_particle_average_dataset(self, points_xyz_nm, name=name, log_message=log_message)
+        return controller.add_particle_average_dataset(self, points_xyz_nm, name=name, log_message=log_message, run_record=run_record)
 
-    def add_particle_average_overlay(self, channels: dict, *, luts: dict, name: str, log_message: str | None=None) -> int | None:
+    def add_particle_average_overlay(self, channels: dict, *, luts: dict, name: str, log_message: str | None=None, run_record: dict | None=None) -> int | None:
         'Add a **multi-channel** averaged overlay: ``channels`` = ``{name: (N,3) nm}``'
         from minflux_viewer.ui.controllers import roi_command_controller as controller
-        return controller.add_particle_average_overlay(self, channels, luts=luts, name=name, log_message=log_message)
+        return controller.add_particle_average_overlay(self, channels, luts=luts, name=name, log_message=log_message, run_record=run_record)
 
     def _show_particle_average(self) -> None:
         'Analyze › Segmentation › Particle Average… — open the particle-averaging'

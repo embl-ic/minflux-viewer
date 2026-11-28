@@ -610,10 +610,12 @@ def add_polygon_rois(self: MainWindow, idx: int, polygons, *, name_prefix: str, 
 
 
 def add_particle_average_dataset(self: MainWindow, points_xyz_nm, *, name: str,
-                                 log_message: str | None = None) -> int | None:
+                                 log_message: str | None = None,
+                                 run_record: dict | None = None) -> int | None:
     """Build a dataset from an averaged particle's pooled localizations
         (``(N, 3)`` nm, already centred/aligned), register it, and open its render
-        view (3-D-ready). Returns the new dataset index."""
+        view (3-D-ready). Returns the new dataset index. *run_record* (what
+        produced the average) is kept as ``metadata["particle_average_run"]``."""
     import uuid
 
     import numpy as np
@@ -635,6 +637,8 @@ def add_particle_average_dataset(self: MainWindow, points_xyz_nm, *, name: str,
     # Unique synthetic path so repeated averages don't dedup onto each other.
     ds.file.folder = f"<particle-average>/{uuid.uuid4().hex}"
     ds.metadata["particle_average"] = True
+    if run_record:
+        ds.metadata["particle_average_run"] = dict(run_record)
     # Coordinates are final/aligned — pin Z scaling factor to 1.0 and suppress auto-z.
     try:
         ds.set_z_scaling_factor(1.0, source="2D (no z correction)")
@@ -661,7 +665,8 @@ def add_particle_average_dataset(self: MainWindow, points_xyz_nm, *, name: str,
 
 
 def add_particle_average_overlay(self: MainWindow, channels: dict, *, luts: dict, name: str,
-                                 log_message: str | None = None) -> int | None:
+                                 log_message: str | None = None,
+                                 run_record: dict | None = None) -> int | None:
     """Add a **multi-channel** averaged overlay: ``channels`` = ``{name: (N,3) nm}``
         (reference channel first). The reference is centred on its median and the
         **same** offset is applied to every channel so they stay aligned; each
@@ -696,6 +701,8 @@ def add_particle_average_overlay(self: MainWindow, channels: dict, *, luts: dict
                 source_version="particle_average", prefs=self._state.prefs)
             ds.file.folder = f"<particle-average>/{uuid.uuid4().hex}"
             ds.metadata["particle_average"] = True
+            if run_record:
+                ds.metadata["particle_average_run"] = dict(run_record)
             try:
                 ds.set_z_scaling_factor(1.0, source="2D (no z correction)")
                 ds.derived["z_scaling_factor"] = 1.0

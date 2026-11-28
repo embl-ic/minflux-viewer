@@ -6,6 +6,7 @@ asymmetric particles.
 """
 
 import numpy as np
+import pytest
 
 from minflux_viewer.analysis import particle_average as pa
 
@@ -114,16 +115,20 @@ def test_template_free_converges():
 
 
 def test_template_free_early_stops_on_convergence():
-    """With a tolerance, iteration stops once the alignment score plateaus — well
-    before the (safety-cap) max iterations, and flags ``converged``."""
+    """With a tolerance, iteration stops at a fixed point (every transform
+    repeated, so the reference cannot change any more) or once the alignment
+    score plateaus — well before the (safety-cap) max iterations — and flags
+    ``converged``."""
     parts = _random_particles(k=10, seed=3)
     res = pa.average_template_free(parts, box_nm=200, pixel_nm=3, n_angles=48,
                                    n_iter=100, tol=1e-4)
     assert res["converged"] is True
     assert res["iterations"] < 100                 # stopped early
-    # last score improvement was below tolerance
+    assert res["status"] in (pa.STOP_FIXED, pa.STOP_PLATEAU)
     h = res["score_history"]
-    assert (h[-1] - h[-2]) <= 1e-4 * max(abs(h[-2]), 1e-12)
+    if res["status"] == pa.STOP_PLATEAU:           # last improvement below tolerance
+        assert (h[-1] - h[-2]) <= 1e-4 * max(abs(h[-2]), 1e-12)
+    assert all(b >= a - 1e-12 for a, b in zip(h, h[1:]))
 
 
 def test_parallel_alignment_matches_serial():
@@ -362,6 +367,60 @@ def test_geometry_outline_ring_and_npc():
     assert np.allclose(np.hypot(corners[:, 0], corners[:, 1]), 40.0, atol=1e-6)  # radius=diam/2
 
 
+def _wide_npc(seed, *, inter=78.0, tilt=None, frac_upper=0.5):
+    """An 8-fold double ring with separation > √2·radius (PCA puts its axis in the
+    ring plane), unequal ring occupancy and a random tilt + in-plane rotation."""
+    from minflux_viewer.analysis import npc_geomfit as gf
+    from minflux_viewer.analysis import ring_axis as ra
+
+    r = np.random.default_rng(seed)
+    pts = []
+    for c in gf.npc_corner_centers(50.0, inter, r.uniform(0, 2 * np.pi)):
+        k = int(round(2 * 12 * (frac_upper if c[2] > 0 else 1.0 - frac_upper)))
+        pts.append(r.normal(c, 3.0, (k, 3)))
+    P = np.vstack(pts)
+    t = r.uniform(0, 15) if tilt is None else tilt
+    az = r.uniform(0, 2 * np.pi)
+    n = ra.tilt_vector_normal(t * np.cos(az), t * np.sin(az))
+    return (pa.rotation_a_to_b([0.0, 0.0, 1.0], n) @ P.T).T + r.uniform(-15, 15, 3)
+
+
+def test_double_ring_tilt_axis_keeps_both_rings_where_pca_merges_them():
+    parts = [_wide_npc(i, frac_upper=0.65) for i in range(8)]
+    tmpl = pa.geometry_template_image("npc", {"diameter_nm": 100.0, "corner_nm": 10.0,
+                                             "symmetry": 8}, box_nm=160, pixel_nm=2.0, sigma_nm=2.0)
+    kw = dict(mode="template", template_img=tmpl, box_nm=160, pixel_nm=2.0, n_angles=72,
+              sigma_nm=2.0, correct_tilt=True)
+    ring = pa.average_particles(parts, tilt_axis="ring", **kw)
+    pca = pa.average_particles(parts, tilt_axis="plane", **kw)
+    z_ring = ring["points"][:, 2]
+    # two layers at ±39 nm about the midplane (not the centroid, which the
+    # 65 % upper ring pulls up by ~12 nm)
+    assert abs(np.median(z_ring[z_ring > 0]) - 39.0) < 3.0
+    assert abs(np.median(z_ring[z_ring < 0]) + 39.0) < 3.0
+    gap_ring = np.mean(np.abs(z_ring) < 15.0)
+    assert gap_ring < 0.05
+    assert ring["mean_tilt_deg"] < 15.0
+    # PCA turns these particles on their side: the gap between the layers fills
+    assert pca["mean_tilt_deg"] > 60.0
+    assert np.mean(np.abs(pca["points"][:, 2]) < 15.0) > 3 * gap_ring + 0.05
+
+
+def test_double_ring_tilt_axis_transforms_replay_and_bad_axis_rejected():
+    parts = [_wide_npc(i) for i in range(4)]
+    res = pa.average_template_free(parts, box_nm=200, pixel_nm=4, n_angles=36, n_iter=3,
+                                   correct_tilt=True, tilt_axis="ring",
+                                   ring_options={"tilt_max_deg": 30.0, "inter_min_nm": 30.0})
+    repro = pa.pool_transformed(parts, res["particle_transforms"])
+    np.testing.assert_allclose(np.sort(repro, axis=0), np.sort(res["points"], axis=0), atol=1e-6)
+    # a particle too small for the ring fit is centred only, its tilt not estimated
+    small = pa.average_template_free(parts[:1] + [parts[1][:5]], box_nm=200, pixel_nm=4,
+                                     n_angles=12, n_iter=1, correct_tilt=True, tilt_axis="ring")
+    assert np.isnan(small["table"][1]["tilt"]) and np.isfinite(small["table"][0]["tilt"])
+    with pytest.raises(ValueError):
+        pa.average_template_free(parts, n_iter=1, correct_tilt=True, tilt_axis="pca")
+
+
 def test_template_provided_npc_with_tilt_runs_3d():
     parts = []
     for i in range(8):
@@ -375,3 +434,73 @@ def test_template_provided_npc_with_tilt_runs_3d():
                                pixel_nm=2.0, n_angles=72, sigma_nm=2.0, correct_tilt=True)
     assert res["mean_tilt_deg"] > 5.0
     assert res["points"].shape[1] == 3
+
+
+# --- exclusions: kept out of the reference, the score and the pool -------------
+def _blob(n=2000, seed=9):
+    rng = np.random.default_rng(seed)
+    return np.column_stack([rng.normal(0, 3, (n, 2)), rng.normal(0, 3, n)])
+
+
+def test_an_excluded_particle_never_trains_the_reference():
+    """Adding a particle that is excluded (here a dense compact blob, which as the
+    densest particle would otherwise seed the reference) leaves the learned
+    reference and every accepted particle's alignment unchanged."""
+    parts = _random_particles(k=8, seed=4)
+    kw = dict(box_nm=200, pixel_nm=4, n_angles=36, n_iter=4, tol=0.0, sigma_nm=4, n_workers=1)
+    base = pa.average_template_free(parts, **kw)
+    blob = _blob()
+    assert blob.shape[0] > max(p.shape[0] for p in parts)       # it would be the seed
+    withx = pa.average_template_free(parts + [blob], exclude={8: "compact blob"}, **kw)
+    np.testing.assert_allclose(withx["template"], base["template"], rtol=0, atol=1e-12)
+    np.testing.assert_allclose([t[:3] for t in withx["transforms"][:8]],
+                               [t[:3] for t in base["transforms"]], atol=1e-12)
+    assert withx["score_history"] == base["score_history"]
+    np.testing.assert_allclose(np.sort(withx["points"], axis=0), np.sort(base["points"], axis=0))
+    row = withx["table"][8]
+    assert row["accepted"] is False and row["qc"] == "compact blob"
+    assert withx["particle_transforms"][8] is None                 # never replayed/pooled
+    assert withx["candidate_transforms"][8] is not None           # still inspectable
+    assert withx["n_accepted"] == 8
+    # without the exclusion the blob does take part (it seeds the reference)
+    plain = pa.average_template_free(parts + [blob], **kw)
+    assert not np.allclose(plain["template"], base["template"])
+
+
+def test_excluded_particles_are_aligned_but_not_pooled_with_a_template():
+    parts = _random_particles(k=5, seed=6)
+    tmpl = pa.render_points(pa.center_particle(_jitter(_L_shape()))[:, :2], 200, 4, sigma_nm=4)
+    kw = dict(box_nm=200, pixel_nm=4, n_angles=24, sigma_nm=4, n_workers=1)
+    all_in = pa.average_template_provided(parts, tmpl, **kw)
+    res = pa.average_template_provided(parts, tmpl, exclude={1: "duplicate of #1"}, **kw)
+    assert [r["accepted"] for r in res["table"]] == [True, False, True, True, True]
+    assert res["table"][1]["qc"] == "duplicate of #1"
+    keep = [0, 2, 3, 4]
+    expect = np.vstack([pa.apply_particle_transform(parts[i], all_in["particle_transforms"][i])
+                        for i in keep])
+    np.testing.assert_allclose(np.sort(res["points"], axis=0), np.sort(expect, axis=0), atol=1e-9)
+    assert res["particle_transforms"][1] is None
+    np.testing.assert_allclose(res["candidate_transforms"][1], all_in["particle_transforms"][1])
+    with pytest.raises(ValueError, match="out of range"):
+        pa.average_template_provided(parts, tmpl, exclude={7: "x"}, **kw)
+
+
+def test_run_provenance_identifies_the_code_and_records_the_settings():
+    import hashlib
+    from pathlib import Path
+
+    from minflux_viewer import __version__
+    from minflux_viewer.analysis import npc_geomfit, particle_overlap, ring_axis
+
+    prov = pa.run_provenance("free", {"box_nm": np.float64(150.0), "angles": np.arange(2),
+                                      "bad": float("nan")},
+                             [{"source": "a", "n_locs": 10}])
+    assert prov["app_version"] == __version__
+    assert prov["algorithm_revision"] == pa.ALGORITHM_REVISION["free"]
+    for mod in (pa, npc_geomfit, ring_axis, particle_overlap):
+        name = mod.__name__.rsplit(".", 1)[-1]
+        assert prov["module_sha256"][name] == hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest()
+    assert prov["settings"] == {"box_nm": 150.0, "angles": [0, 1], "bad": None}
+    assert prov["n_particles"] == 1 and prov["particles"][0]["source"] == "a"
+    import json
+    json.dumps(prov)                                               # JSON-ready throughout
