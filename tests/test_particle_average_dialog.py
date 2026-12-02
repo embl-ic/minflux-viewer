@@ -339,6 +339,7 @@ def test_split_half_is_refused_with_too_few_groups_and_makes_an_overlay_otherwis
     assert "unavailable" in dlg._status.text() and not made
     dlg._insp = _geomfit_context(10)
     dlg._split_half(list(range(10)))
+    qtbot.waitUntil(lambda: bool(made), timeout=10000)
     assert set(made["ch"]) == {"half A", "half B"}
     assert made["run_record"]["split_half"]["n_groups"] == 10
     assert "image agreement" in dlg._status.text() and "median diameter" in dlg._status.text()
@@ -657,7 +658,7 @@ def test_a_re_run_keeps_rejections_through_filters_and_changed_settings(qtbot, m
         [np.asarray(p1, float)], box_nm=s["box_nm"], pixel_nm=s["pixel_nm"],
         n_angles=s["n_angles"], sigma_nm=s["sigma_nm"], n_iter=s["n_iter"], tol=s["tol"],
         correct_tilt=s["correct_tilt"], tilt_axis=s["tilt_axis"], ring_options=s["ring_options"],
-        max_shift_nm=s["max_shift_nm"], n_workers=1)
+        max_shift_nm=s["max_shift_nm"], subpixel=s["subpixel"], n_workers=1)
     np.testing.assert_allclose(pts, alone["points"][:, :3], atol=1e-9)
 
 
@@ -796,3 +797,80 @@ def test_the_run_record_tells_row_selections_and_calibrations_apart(qtbot, tmp_p
                              content="raw", include={"recipe": True, "derived": True})
     back = L.load_zarr(written[0]).metadata["particle_average_run"]
     assert back["particles"] == src and back["method"] == "free"
+
+
+def test_the_main_run_keeps_its_task_until_the_queued_finished_signal(qtbot, monkeypatch):
+    """A real worker thread with queued delivery: the result arrives before the
+    task's own finished signal. The dialog must still own the runnable then -- a
+    task collected at that point broke its finished callback -- and release it
+    once finished has arrived."""
+    import gc
+    from types import SimpleNamespace
+
+    from minflux_viewer.core.app_state import AppState
+    from minflux_viewer.core.particle_set import ParticleData
+    from minflux_viewer.ui.analysis.particle_average_dialog import ParticleAverageWindow
+    from tests.npc_synthetic import make_set
+
+    made: dict = {}
+    retained: list = []
+    owner = SimpleNamespace(add_particle_average_dataset=lambda p, **kw: made.update(points=p, **kw))
+    dlg = ParticleAverageWindow(AppState(), owner=owner)
+    qtbot.addWidget(dlg)
+    _budget(monkeypatch, 64 * 1024**3)
+    dlg._particles = [ParticleData(points=p, tid=t, source="synthetic")
+                      for p, t, _x in make_set(4, seed=42)]
+    dlg._channels_by_particle = [{} for _ in dlg._particles]
+    dlg._angles.setValue(12)
+    monkeypatch.setattr(dlg, "_show_fit_table", lambda *a, **kw: None)
+    real = dlg._on_done
+
+    def delivered(*args):
+        real(*args)
+        retained.append(dlg._task is not None)
+        gc.collect()                                   # what freed the task before the fix
+
+    monkeypatch.setattr(dlg, "_on_done", delivered)
+    dlg._run()
+    qtbot.waitUntil(lambda: bool(made), timeout=15000)
+    qtbot.waitUntil(lambda: dlg._task is None, timeout=5000)
+    qtbot.wait(50)                                     # the deferred disconnect runs
+    assert made["points"].shape[0] > 0
+    assert retained == [True]                          # owned while finished was still queued
+
+
+def test_sub_pixel_refinement_is_on_by_default_for_the_template_only(qtbot, monkeypatch):
+    """D16: the option follows the method -- on for the template, off for the
+    learned methods -- until set by hand; the run record says which was used."""
+    from minflux_viewer.analysis import particle_average as pa
+    from minflux_viewer.core.particle_set import ParticleData
+    from tests.npc_synthetic import make_set
+
+    parts = [ParticleData(points=P, tid=t, source="acq", roi_name=f"p{i}")
+             for i, (P, t, _x) in enumerate(make_set(4, seed=8, occupancy=0.8))]
+    dlg, _pool, made = _image_dialog(qtbot, monkeypatch, parts, ring=False)
+    assert not dlg._subpixel.isChecked()                        # template-free: off
+    for method, on in (("npc_free", False), ("template", True), ("free", False)):
+        dlg._method.setCurrentIndex(dlg._method.findData(method))
+        assert dlg._subpixel.isChecked() is on, method
+    dlg._method.setCurrentIndex(dlg._method.findData("template"))
+    dlg._tilt_correct.setChecked(False)
+    calls = []
+    real = pa.average_particles
+
+    def spy(*a, **kw):
+        calls.append(kw.get("subpixel"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(pa, "average_particles", spy)
+    dlg._run()
+    _table(qtbot, dlg)
+    assert calls == [True] and made[-1][1]["run_record"]["settings"]["subpixel"] is True
+    assert made[-1][1]["run_record"]["algorithm_revision"] == pa.ALGORITHM_REVISION["template"]
+    dlg._subpixel.click()                                         # by hand: off, and kept
+    dlg._method.setCurrentIndex(dlg._method.findData("free"))
+    dlg._method.setCurrentIndex(dlg._method.findData("template"))
+    assert not dlg._subpixel.isChecked()
+    dlg._run()
+    _table(qtbot, dlg)
+    assert calls[-1] is False and made[-1][1]["run_record"]["settings"]["subpixel"] is False

@@ -30,6 +30,57 @@ def _ready(qtbot, win):
     qtbot.waitUntil(lambda: win._data_preview._task is None and not win._data_preview._pending, timeout=10000)
 
 
+def test_crop_box_follows_the_actual_ring_and_disk_kernel_until_edited(state, qtbot):
+    win = _window(state, qtbot)
+    _ready(qtbot, win)
+    assert win._box_size.value() == 150.0
+    win._param_spins["diameter_nm"].setValue(120.0)
+    assert win._box_size.value() == 180.0
+    win._param_spins["diameter_nm"].setValue(103.0)
+    assert win._box_size.value() == 155.0
+    win._model_combo.setCurrentIndex(win._model_combo.findData("disk"))
+    win._param_spins["diameter_nm"].setValue(60.0)
+    assert win._box_size.value() == 100.0
+    win._param_spins["diameter_nm"].setValue(120.0)
+    assert win._box_size.value() == 180.0
+    win._box_size.setValue(175.0)
+    win._param_spins["diameter_nm"].setValue(150.0)
+    win._model_combo.setCurrentIndex(win._model_combo.findData("ring"))
+    assert win._box_size.value() == 175.0
+    win._save_prefs()
+    assert state.prefs["conv_segmentation"]["box_auto"] is False
+    other = _window(state, qtbot)
+    assert other._box_size.value() == 175.0
+    other._param_spins["diameter_nm"].setValue(200.0)
+    assert other._box_size.value() == 175.0
+    _ready(qtbot, win)
+    _ready(qtbot, other)
+
+
+def test_automatic_box_mode_persists_and_other_kernels_keep_100_nm(state, qtbot):
+    win = _window(state, qtbot)
+    _ready(qtbot, win)
+    win._param_spins["diameter_nm"].setValue(120.0)
+    win._save_prefs()
+    other = _window(state, qtbot)
+    assert other._box_size.value() == 180.0
+    other._param_spins["diameter_nm"].setValue(130.0)
+    assert other._box_size.value() == 195.0
+    other._model_combo.setCurrentIndex(other._model_combo.findData("gaussian"))
+    assert other._box_size.value() == 100.0
+    _ready(qtbot, win)
+    _ready(qtbot, other)
+
+
+def test_a_saved_legacy_crop_size_is_preserved_as_a_user_value(state, qtbot):
+    state.prefs["conv_segmentation"] = {"model": "ring", "box_size": 125.0}
+    win = _window(state, qtbot)
+    assert win._box_size.value() == 125.0
+    win._param_spins["diameter_nm"].setValue(200.0)
+    assert win._box_size.value() == 125.0
+    _ready(qtbot, win)
+
+
 def _window(state, qtbot):
     win = ConvSegmentationWindow(state, 0)
     qtbot.addWidget(win)

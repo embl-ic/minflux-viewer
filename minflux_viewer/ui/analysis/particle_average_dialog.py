@@ -34,7 +34,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -117,6 +117,7 @@ def _template_model_spec(key: str):
 def _overlap_snapshot(particles) -> list:
     """What the overlap check reads from each particle, captured on the UI
     thread so a later collect/remove cannot change a submitted run."""
+    from copy import deepcopy
     from types import SimpleNamespace
 
     def ro(a):
@@ -125,7 +126,7 @@ def _overlap_snapshot(particles) -> list:
     keys = ("source_identity", "rezero_offset", "z_scaling_factor", "z_scale", "transform_4x4")
     return [SimpleNamespace(points=ro(p.points), tid=ro(p.tid), loc=ro(p.loc),
                             source_row=ro(p.source_row),
-                            meta={k: p.meta[k] for k in keys if k in (p.meta or {})})
+                            meta=deepcopy({k: p.meta[k] for k in keys if k in (p.meta or {})}))
             for p in particles]
 
 
@@ -160,6 +161,8 @@ def _run_sources(particles) -> list:
     its points (re-zero offset, Z scaling factor, Z scale, display transform;
     None = not recorded) and digests of the points and trace ids it brought.
     A dataset fingerprint alone identifies the acquisition, not the crop."""
+    from copy import deepcopy
+
     out = []
     for p in particles:
         meta = p.meta or {}
@@ -170,13 +173,29 @@ def _run_sources(particles) -> list:
             "observations": _observations(p),
             "rezero_offset": meta.get("rezero_offset"),
             "z_scaling_factor": meta.get("z_scaling_factor"),
+            "z_scaling_source": meta.get("z_scaling_source"),
+            "source_num_dim": meta.get("source_num_dim"),
+            "crop_box": meta.get("crop_box"),
             "z_scale": meta.get("z_scale"),
             "transform_4x4": None if tf is None else np.asarray(tf, float).reshape(4, 4),
             "source_version": meta.get("source_version"),
             "points_sha256": _digest(p.points, "<f8"),
             "tid_sha256": None if p.tid is None else _digest(p.tid, "<f8"),
         })
-    return out
+    # Freeze compound metadata on submission, just as the fitting buffers are
+    # captured then. Later edits cannot change the recipe written by the worker.
+    return deepcopy(out)
+
+
+def _collection_warning(particles) -> str:
+    unset = [p for p in particles if p.meta.get("source_num_dim") == 3
+             and p.meta.get("z_scaling_source") == "default"]
+    if not unset:
+        return ""
+    factors = sorted({float(p.meta["z_scaling_factor"]) for p in unset})
+    values = ", ".join(str(v) for v in factors)
+    return (f"{len(unset)} particles collected with Z scaling factor {values}, never set: "
+            "axial sizes are apparent.")
 
 
 def _fit_input(arrays, trace_grouping: bool) -> dict:
@@ -450,6 +469,13 @@ class ParticleAverageWindow(QDialog):
         rb.addRow("Ring tilt max:", self._ring_tilt_max)
         rb.addRow("Ring separation min:", self._ring_inter_min)
         rb.addRow("Max shift from ring centre:", self._ring_max_shift)
+        self._second_limit = QCheckBox("Second pass without shifts at the limit")
+        self._second_limit.setToolTip(
+            "Off by default. Run the average a second time without the particles whose "
+            "shift ended on the limit above, so they shape no reference. On sparse, "
+            "background-heavy data many good pores end there, so 'At limit' alone is a "
+            "weak rejection signal. Both passes are recorded with the result.")
+        rb.addRow("", self._second_limit)
         self._multichannel = QCheckBox("Combine overlay channels (apply transform)")
         self._multichannel.setToolTip(
             "When the active dataset is one channel of an overlay: align/average using "
@@ -458,6 +484,19 @@ class ParticleAverageWindow(QDialog):
             "Default on for an overlay; only the reference channel is used to align.")
         self._multichannel.clicked.connect(lambda *_: setattr(self, "_multichannel_user_set", True))
         self._image_group = self._trace_group_checkbox()
+        self._second_outliers = QCheckBox("Second pass without score outliers")
+        self._second_outliers.setToolTip(
+            "Off by default. Every run flags 'score outliers': accepted particles whose "
+            "score against a reference without themselves (the LOO score) lies more than "
+            "3 robust standard deviations below the median. With this on, the average "
+            "is run a second time without them, so they shape no reference. A re-run "
+            "with a fit table's verdicts never leaves out a particle the table accepts. "
+            "Both passes are recorded with the result.\n"
+            "The flag needs a stable reference: it is reliable with a template and with "
+            "the NPC-assisted method. With generic template-free averaging on a small, "
+            "sparse set the learned reference itself is unstable and the flag is not "
+            "reliable. A diffuse cloud is rarely flagged: its smooth image still matches "
+            "a blurred reference.")
         ib.addRow("Average box:", self._box_size)
         ib.addRow("Pixel size:", self._pixel)
         ib.addRow("Rotation steps:", self._angles)
@@ -467,6 +506,20 @@ class ParticleAverageWindow(QDialog):
         ib.addRow("Tilt axis:", self._tilt_axis)
         ib.addRow(self._ring_box)
         ib.addRow("", self._image_group)
+        ib.addRow("", self._second_outliers)
+        self._subpixel = QCheckBox("Sub-pixel refinement")
+        self._subpixel.setChecked(False)            # follows the method; see _on_method_changed
+        self._subpixel.setToolTip(
+            "Refine each particle's alignment below one pixel and one rotation step "
+            "(parabolic around the best grid answer), score the refined transform exactly, "
+            "and keep it only when that score is higher. On by default for the template "
+            "method, where on simulated pores it cut the per-particle centre error by "
+            "15-27 %; off by default for the learned methods (2-18 % with the NPC-assisted "
+            "method). The average itself barely changed; runs take 5-20 % longer. A choice "
+            "made here by hand is kept when the method changes; the run record says which "
+            "was used.")
+        self._subpixel.clicked.connect(lambda *_: setattr(self, "_subpixel_user_set", True))
+        ib.addRow("", self._subpixel)
         mv.addWidget(self._image_box)
 
         # NPC geometry model-fit params (unbiased canonical two-ring fit)
@@ -517,6 +570,17 @@ class ParticleAverageWindow(QDialog):
             gb.addRow(lbl, w)
         gb.addRow("", self._geom_group)
         gb.addRow("", self._geom_subunit_init)
+        self._geom_compare = QCheckBox("Compare models (one ring; fold − 1 / + 1) — about 4× slower")
+        self._geom_compare.setToolTip(
+            "Off by default. Refit every accepted particle as one ring (inter-ring distance "
+            "fixed at 0) and as two rings at one fold fewer and one more, to the same data "
+            "with the same likelihood, and compare AICc with the two-ring fit (the table's "
+            "ΔAICc columns: positive favours the two-ring fit). 'Not decisive' when the "
+            "best model leads by less than 2; 'incomplete' when an alternative fit did not "
+            "converge (never decisive, since the missing model might have won). The run "
+            "summary counts crops, not independent pores. A report only: acceptance does "
+            "not change.")
+        gb.addRow("", self._geom_compare)
         info = QLabel("Fits a canonical 8-corner two-ring NPC to each particle's 3-D "
                       "points, starting from the fitted double-ring axis and from +Z; "
                       "the better likelihood wins. Inter-ring min = 0 also allows a "
@@ -575,6 +639,8 @@ class ParticleAverageWindow(QDialog):
         self._template_box.setVisible(m == "template")
         self._image_box.setVisible(m in _IMAGE_METHODS)
         self._geomfit_box.setVisible(m == "geomfit")
+        if hasattr(self, "_subpixel") and not getattr(self, "_subpixel_user_set", False):
+            self._subpixel.setChecked(m == "template")      # D16: on for the template only
         if m == "npc_free" and hasattr(self, "_tilt_correct"):
             # The NPC assumption comes with the NPC double-ring preparation (and its
             # checks); still user-changeable.
@@ -731,6 +797,11 @@ class ParticleAverageWindow(QDialog):
             f"Collected {added} particle(s) from '{ds.name}'{extra} "
             f"(total {len(self._particles)}).")
 
+        warning = _collection_warning(self._particles[-added:] if added else [])
+        if warning:
+            self._status.setText(self._status.text() + " " + warning)
+            self._state.log(warning)
+
     def _collect_multichannel(self, ds, records) -> int:
         """Collect the reference particle **and** the co-located points from every
         other overlay channel (re-zeroed by the reference offset) per ROI."""
@@ -859,6 +930,9 @@ class ParticleAverageWindow(QDialog):
                f"(total {len(self._particles)}).")
         if errors:
             msg += f"  {len(errors)} file(s) failed."
+        warning = _collection_warning(loaded)
+        if warning:
+            msg += " " + warning
         self._state.log(msg)
         self._status.setText(msg)
 
@@ -958,6 +1032,8 @@ class ParticleAverageWindow(QDialog):
         grouped = self._grouped_points(use_grouping)
         ov_snapshot = _overlap_snapshot(self._particles)
         sources = _run_sources(self._particles)
+        crop_boxes = [None if p.meta.get("crop_box") is None else dict(p.meta["crop_box"])
+                      for p in self._particles]
         import uuid
 
         run_id = uuid.uuid4().hex                  # ties a table, its re-runs and their records
@@ -993,6 +1069,9 @@ class ParticleAverageWindow(QDialog):
                                "n_groups": report.get("n_groups", 0),
                                "excluded": {str(k + 1): v for k, v in report["exclude"].items()}}
             prov["result"] = desc
+            for row, source in zip(table, sources):
+                row["z_scaling_source"] = source["z_scaling_source"]
+                row["source_num_dim"] = source["source_num_dim"]
             summary = pstats.run_summary(table)
             prov["run_summary"] = summary["counts"]
             text = summary["text"]
@@ -1032,14 +1111,15 @@ class ParticleAverageWindow(QDialog):
 
             g_settings = dict(diameter_bounds=dbounds, inter_bounds=ibounds, rim_bounds=rbounds,
                               tilt_max_deg=tmax, symmetry=gsym, min_gof=gmingof,
-                              max_iter=gmaxiter, max_fev=2 * gmaxiter, subunit_init=g_subinit)
+                              max_iter=gmaxiter, max_fev=2 * gmaxiter, subunit_init=g_subinit,
+                              model_comparison=bool(self._geom_compare.isChecked()))
 
             def compute(progress):
                 from minflux_viewer.analysis import npc_geomfit as gfit
                 report = po.source_overlap(ov_snapshot)
                 res = gfit.average_npc_geomfit(
                     g_particles, init_particles=g_init_pts, init_tids=g_init_tids,
-                    exclude=report["exclude"], progress=progress, **g_settings)
+                    exclude=report["exclude"], progress=progress, crop_boxes=crop_boxes, **g_settings)
                 _merge_overlap(res["table"], report)
                 diams = [r["diameter"] for r in res["table"] if np.isfinite(r.get("diameter", np.nan))]
                 med = float(np.median(diams)) if diams else float("nan")
@@ -1053,13 +1133,37 @@ class ParticleAverageWindow(QDialog):
                 if n_amb:
                     desc += (f"; ambiguity detected for {n_amb} accepted particle(s): another "
                              "searched optimum within 2 nats differs by > 10 nm (Ambiguous column)")
+                n_low = sum(1 for r in res["table"] if r.get("accepted")
+                            and "low occupancy" in str(r.get("flags")))
+                if n_low:
+                    desc += f"; {n_low} accepted fit(s) with low corner occupancy (Flags column)"
+                not_traces = {k: n for k, n in (res.get("occupancy_from") or {}).items()
+                              if k != gfit.OCCUPANCY_TRACES}
+                if not_traces:
+                    desc += "; corner occupancy not on trace centroids for " + ", ".join(
+                        f"{n} fit(s): {k}" for k, n in not_traces.items())
+                comparison = res.get("model_comparison")
+                if comparison:
+                    prefs = ", ".join(f"{n} {label}" for label, n in sorted(
+                        comparison["preferred"].items(), key=lambda kv: -kv[1])) or "none"
+                    cover = ", ".join(f"{c['label']} {c['available']}/{c['of']}"
+                                      for c in comparison["coverage"].values())
+                    desc += (f"; model comparison (AICc) over {comparison['compared']} accepted "
+                             f"crop(s): {comparison['complete']} complete ({prefs}; "
+                             f"{comparison['decisive']} decisive), {comparison['incomplete']} "
+                             f"incomplete (an alternative fit failed; never counted as decisive); "
+                             f"alternatives compared: {cover}; "
+                             f"{comparison['population_note']}")
                 desc = _with_overlap(desc, report)
                 mats = res.get("particle_transforms", [])
+                prov = _provenance(g_settings, report, desc, res["table"])
+                if comparison:
+                    prov["model_comparison"] = pa.json_ready(comparison)
                 extra = {
                     "table": res.get("table", []), "min_gof": gmingof, "mode": "geomfit",
                     "fits": res.get("fits", []), "aligned": res.get("aligned", []),
                     "symmetry": gsym, "particle_transforms": mats,
-                    "provenance": _provenance(g_settings, report, desc, res["table"])}
+                    "provenance": prov}
                 if mc["channels"]:
                     extra["channels"] = {name: pa.pool_transformed(pl, mats)
                                          for name, pl in mc["channels"].items()}
@@ -1085,18 +1189,55 @@ class ParticleAverageWindow(QDialog):
             max_shift = float(self._ring_max_shift.value()) if ring_prep else 0.0
             img_settings = dict(box_nm=box, pixel_nm=px, n_angles=n_ang, sigma_nm=px,
                                 correct_tilt=tilt, tilt_axis=tilt_axis, ring_options=ring_options,
-                                max_shift_nm=max_shift if max_shift > 0 else None)
+                                max_shift_nm=max_shift if max_shift > 0 else None,
+                                subpixel=bool(self._subpixel.isChecked()))
+            # Optional second pass (both off by default): leave out flagged particles
+            # so they shape no reference. The limit applies only with a shift window.
+            second = {"score_outliers": bool(self._second_outliers.isChecked()),
+                      "at_limit": bool(ring_prep and max_shift > 0
+                                       and self._second_limit.isChecked())}
+            protected = set(v_accept)              # a table re-run: its column is the selection
+
+            def _second_pass(res, run):
+                """Run again without the flagged accepted particles, when asked for.
+                The first pass's exclusions stay; a particle the fit table accepts is
+                never left out. Records what was asked and what was left out."""
+                if not (second["score_outliers"] or second["at_limit"]):
+                    return res
+                left: dict = {}
+                for i, r in enumerate(res.get("table", [])):
+                    if not r.get("accepted") or i in protected:
+                        continue
+                    if second["score_outliers"] and r.get("score_outlier"):
+                        left[i] = "score outlier (first pass)"
+                    elif second["at_limit"] and r.get("at_limit"):
+                        left[i] = "shift at the search limit (first pass)"
+                info = {"requested": dict(second),
+                        "left_out": {str(i + 1): why for i, why in sorted(left.items())},
+                        "first_pass": {"n_accepted": res.get("n_accepted"),
+                                       "status": res.get("status"),
+                                       "score_outlier_rule": res.get("score_outlier_rule")}}
+                if left:
+                    res = run(left)
+                res["second_pass"] = info
+                return res
 
             def _image_summary(res) -> str:
                 """Exclusions and limits the table shows, for the result line."""
                 rows = res.get("table", [])
                 qc = sum(1 for r in rows if r.get("qc") and not r["qc"].startswith("duplicate"))
                 lim = sum(1 for r in rows if r.get("accepted") and r.get("at_limit"))
+                out_n = sum(1 for r in rows if r.get("accepted") and r.get("score_outlier"))
                 out = ""
                 if qc:
                     out += f"; {qc} kept out by the checks (QC column)"
                 if lim:
                     out += f"; {lim} accepted shift(s) at the search limit (At limit column)"
+                if out_n:
+                    out += f"; {out_n} accepted score outlier(s) (Score outlier column)"
+                left = ((res.get("second_pass") or {}).get("left_out")) or {}
+                if left:
+                    out += f"; second pass without {len(left)} flagged particle(s)"
                 return out
 
             def _extra(res, geom, report, settings, desc):
@@ -1111,11 +1252,15 @@ class ParticleAverageWindow(QDialog):
                                      for name, pl in mc["channels"].items()}
                     e.update({"ref_name": mc["ref_name"], "luts": mc["luts"],
                               "ref_lut": mc["ref_lut"]})
+                prov = _provenance(settings, report, desc, res.get("table", []))
+                prov["score_outlier_rule"] = pa.json_ready(res.get("score_outlier_rule"))
+                if res.get("second_pass") is not None:
+                    prov["second_pass"] = pa.json_ready(res["second_pass"])
                 e.update({"table": res.get("table", []), "mode": method, "geom": geom,
                           "status": res.get("status"),
                           "particle_transforms": res.get("particle_transforms", []),
                           "candidate_transforms": res.get("candidate_transforms"),
-                          "provenance": _provenance(settings, report, desc, res.get("table", []))})
+                          "provenance": prov})
                 return e
 
             if method == "template":
@@ -1130,14 +1275,19 @@ class ParticleAverageWindow(QDialog):
                     return
                 period = pa.template_rotation_period(key, params)
                 t_settings = {**img_settings, "rotation_period_deg": period, "template": key,
-                              "template_params": params}
+                              "template_params": params, "second_pass": dict(second)}
 
                 def compute(progress):
                     report = po.source_overlap(ov_snapshot)
-                    res = pa.average_particles(particles, mode="template", template_img=tmpl,
-                                               exclude=_excluded(report), override_qc=v_accept,
-                                               progress=progress, rotation_period_deg=period,
-                                               **img_settings)
+
+                    def run(extra):
+                        return pa.average_particles(
+                            particles, mode="template", template_img=tmpl,
+                            exclude={**extra, **_excluded(report)}, override_qc=v_accept,
+                            crop_boxes=crop_boxes, progress=progress,
+                            rotation_period_deg=period, **img_settings)
+
+                    res = _second_pass(run({}), run)
                     desc = _with_overlap(f"template '{key_label}'{tilt_tag}" + _image_summary(res),
                                          report)
                     return res["points"], desc, _extra(res, (key, params), report, t_settings, desc)
@@ -1147,15 +1297,21 @@ class ParticleAverageWindow(QDialog):
                 assisted = method == "npc_free"
                 sym_kw = (dict(reference_symmetry=_NPC_FOLD, rotation_period_deg=360.0 / _NPC_FOLD)
                           if assisted else {})
-                f_settings = {**img_settings, **sym_kw, "n_iter": n_iter, "tol": conv_tol}
+                f_settings = {**img_settings, **sym_kw, "n_iter": n_iter, "tol": conv_tol,
+                              "second_pass": dict(second)}
                 label = (f"NPC-assisted reference averaging ({_NPC_FOLD}-fold)" if assisted
                          else "template-free")
 
                 def compute(progress):
                     report = po.source_overlap(ov_snapshot)
-                    res = pa.average_particles(particles, mode="free", n_iter=n_iter, tol=conv_tol,
-                                               exclude=_excluded(report), override_qc=v_accept,
-                                               progress=progress, **sym_kw, **img_settings)
+
+                    def run(extra):
+                        return pa.average_particles(
+                            particles, mode="free", n_iter=n_iter, tol=conv_tol,
+                            exclude={**extra, **_excluded(report)}, override_qc=v_accept,
+                            crop_boxes=crop_boxes, progress=progress, **sym_kw, **img_settings)
+
+                    res = _second_pass(run({}), run)
                     desc = _with_overlap(
                         f"{label}, {res.get('iterations', 0)} iter ({res.get('status', '')})"
                         f"{tilt_tag}" + _image_summary(res), report)
@@ -1176,7 +1332,18 @@ class ParticleAverageWindow(QDialog):
         task.signals.done.connect(lambda result: self._on_done(*result))
         task.signals.failed.connect(self._on_failed)
         task.signals.cancelled.connect(self._on_cancelled)
-        task.signals.finished.connect(lambda _task=task: detach_task_signals(_task))
+
+        def finished():
+            # As the split-half path: the dialog keeps the runnable until its
+            # queued finished signal arrives (done/failed/cancelled can be
+            # delivered first), and disconnects only after this callback returns.
+            from functools import partial
+
+            QTimer.singleShot(0, partial(detach_task_signals, task))
+            if self._task is task:
+                self._task = None
+
+        task.signals.finished.connect(finished)
         self._task = task
         from minflux_viewer.ui.common.background_tasks import shared_thread_pool
 
@@ -1193,7 +1360,8 @@ class ParticleAverageWindow(QDialog):
                 f"Particle averaging ({self._pending.get('method', '')})", done / total)
 
     def _on_done(self, pts, desc: str, extra=None) -> None:
-        self._task = None
+        # self._task stays set until the task's queued finished signal (see
+        # _start_run); the result is complete here, so the button is free.
         self._run_btn.setEnabled(True)
         self._state.log_progress(format_progress_bar(1.0, done=True), final=True)
         self._state.status_message.emit("Particle average: done.")
@@ -1382,6 +1550,9 @@ class ParticleAverageWindow(QDialog):
         ctx = ctx if ctx is not None else getattr(self, "_insp", None)
         if not ctx:
             return
+        if self._task is not None:
+            self._status.setText("An averaging is running; try the split-half check afterwards.")
+            return
         method = ctx["method"]
         table = ctx.get("table") or []
         chosen = set(int(i) for i in selected)
@@ -1400,37 +1571,28 @@ class ParticleAverageWindow(QDialog):
         sigma = float(settings.get("sigma_nm") or px)
         info = {"seed": halves["seed"], "n_groups": halves["n_groups"], "method": method,
                 "from_run": ctx.get("run_id"),
+                "independence": halves["independence"],
                 "half_a": [i + 1 for i in a], "half_b": [i + 1 for i in b]}
+        aligned = ctx.get("aligned") or []
         if method == "geomfit":
-            aligned = ctx.get("aligned") or []
-
-            def pool(idx):
-                arrs = [np.asarray(aligned[i], float)[:, :3] for i in idx
-                        if i < len(aligned) and aligned[i] is not None]
-                return np.vstack(arrs) if arrs else np.empty((0, 3))
-
             for key, half in (("a", a), ("b", b)):
                 for col in ("diameter", "inter"):
                     vals = [float(table[i][col]) for i in half if np.isfinite(table[i].get(col, np.nan))]
                     info[f"median_{col}_{key}"] = float(np.median(vals)) if vals else float("nan")
-            self._finish_split_half(pool(a), pool(b), info, box, px, sigma, prov)
-            return
         parts = ctx.get("particles") or []
-        if method == "template":
-            mats = ctx.get("ptransforms") or []
-            A = pa.pool_transformed([parts[i] for i in a], [mats[i] for i in a])
-            B = pa.pool_transformed([parts[i] for i in b], [mats[i] for i in b])
-            self._finish_split_half(A, B, info, box, px, sigma, prov)
-            return
-        if self._task is not None:
-            self._status.setText("An averaging is running; try the split-half check afterwards.")
-            return
+        mats = ctx.get("ptransforms") or []
+        learned = method in ("free", "npc_free")
+        info["frc_note"] = (
+            "Half B is registered onto half A; learned-reference split-half FRC is mildly optimistic."
+            if learned else "Fixed per-particle alignments; the halves are not registered to each other.")
         keys = ("box_nm", "pixel_nm", "n_angles", "sigma_nm", "correct_tilt", "tilt_axis",
                 "ring_options", "max_shift_nm", "n_iter", "tol", "reference_symmetry",
-                "rotation_period_deg")
+                "rotation_period_deg", "subpixel")
         kw = {k: settings[k] for k in keys if settings.get(k) is not None}
         period = float(kw.get("rotation_period_deg", 360.0))
-        half_a, half_b = [parts[i] for i in a], [parts[i] for i in b]
+        inputs = aligned if method == "geomfit" else parts
+        half_a, half_b = ([inputs[i] for i in idx if i < len(inputs) and inputs[i] is not None]
+                          for idx in (a, b))
         reg_angles = 72                                      # register_onto's search
         # Admission before submission: both halves' inputs and pooled results
         # (half A is kept while half B runs), each half's concurrent angle stacks,
@@ -1439,7 +1601,14 @@ class ParticleAverageWindow(QDialog):
 
         sizes = [int(np.asarray(p).shape[0]) for p in half_a + half_b]
         n_b = sum(int(np.asarray(p).shape[0]) for p in half_b)
-        estimate = (_image_job_bytes(sum(np.asarray(p).nbytes for p in half_a + half_b),
+        payload = sum(np.asarray(p).nbytes for p in half_a + half_b)
+        try:
+            estimate = pstats.half_frc_bytes(box) + 8 * payload
+        except ValueError as exc:
+            self._status.setText(f"Split-half check not started: {exc}")
+            return
+        if learned:
+            estimate += (_image_job_bytes(payload,
                                      box_nm=box, pixel_nm=px,
                                      n_angles=int(kw.get("n_angles", pa.DEFAULT_N_ANGLES)),
                                      n_particles=max(len(half_a), len(half_b)),
@@ -1457,25 +1626,34 @@ class ParticleAverageWindow(QDialog):
         def compute(progress):
             # Each half is exactly its accepted particles: a hand verdict that
             # overrode an NPC check holds here too.
-            ra = pa.average_template_free(half_a, override_qc=range(len(half_a)), **kw)
-            progress(1, 2)
-            rb = pa.average_template_free(half_b, override_qc=range(len(half_b)), **kw)
-            progress(2, 2)
-            ref, moved, reg = pstats.register_onto(ra["points"], rb["points"], box_nm=box,
-                                               pixel_nm=px, sigma_nm=sigma, n_angles=reg_angles,
-                                               rotation_period_deg=period)
-            return ref, "split-half", {"half_b": moved, "registration": reg}
+            run_info = dict(info)
+            if learned:
+                ra = pa.average_template_free(half_a, override_qc=range(len(half_a)), **kw)
+                progress(1, 3)
+                rb = pa.average_template_free(half_b, override_qc=range(len(half_b)), **kw)
+                ref, moved, reg = pstats.register_onto(ra["points"], rb["points"], box_nm=box,
+                                                   pixel_nm=px, sigma_nm=sigma, n_angles=reg_angles,
+                                                   rotation_period_deg=period)
+                run_info["registration_b_onto_a"] = reg
+            elif method == "template":
+                ref, moved = (pa.pool_transformed([parts[i] for i in idx], [mats[i] for i in idx])
+                              for idx in (a, b))
+            else:
+                ref, moved = (np.vstack(half) if half else np.empty((0, 3))
+                              for half in (half_a, half_b))
+            progress(2, 3)
+            run_info["image_agreement"] = pstats.image_agreement(
+                ref, moved, box_nm=box, pixel_nm=px, sigma_nm=sigma)
+            frc = pstats.half_frc(ref, moved, box, pixel_nm=1.0)
+            progress(3, 3)
+            return ref, "split-half", {"half_b": moved, "info": run_info, "frc": frc}
 
         def done(result):
-            self._task = None
             self._run_btn.setEnabled(True)
             ref, _desc, extra = result
-            self._finish_split_half(ref, extra["half_b"],
-                                    {**info, "registration_b_onto_a": extra["registration"]},
-                                    box, px, sigma, prov)
+            self._finish_split_half(ref, extra["half_b"], extra["info"], prov, extra["frc"])
 
         def failed(msg):
-            self._task = None
             self._run_btn.setEnabled(True)
             self._status.setText(f"Split-half check failed: {msg}")
 
@@ -1484,31 +1662,54 @@ class ParticleAverageWindow(QDialog):
         task.signals.done.connect(done)
         task.signals.failed.connect(failed)
         task.signals.cancelled.connect(lambda: failed("cancelled"))
-        task.signals.finished.connect(lambda _task=task: detach_task_signals(_task))
+
+        def finished():
+            # Disconnect after this queued callback returns. Destroying its
+            # Python closure while Qt is invoking it is unsafe on some builds.
+            from functools import partial
+
+            QTimer.singleShot(0, partial(detach_task_signals, task))
+            # Keep the runnable alive until its queued finished signal arrives;
+            # done/failed can be delivered before the worker emits finished.
+            self._task = None
+
+        task.signals.finished.connect(finished)
         self._task = task
         self._run_btn.setEnabled(False)
-        self._status.setText("Split-half check: averaging each half…")
+        self._status.setText("Split-half check: preparing halves and fine-grid FRC…")
         from minflux_viewer.ui.common.background_tasks import shared_thread_pool
 
         shared_thread_pool("particle-average").start(task)
 
-    def _finish_split_half(self, A, B, info, box, px, sigma, prov) -> None:
+    def _finish_split_half(self, A, B, info, prov, frc) -> None:
         """Report the two half averages and open them as an overlay."""
+        from dataclasses import asdict
+
         A, B = np.asarray(A, float), np.asarray(B, float)
         if A.ndim != 2 or B.ndim != 2 or not A.shape[0] or not B.shape[0]:
             self._status.setText("Split-half check: a half produced no localizations.")
             return
-        r = pstats.image_agreement(A, B, box_nm=box, pixel_nm=px, sigma_nm=sigma)
-        info["image_agreement"] = r
-        text = (f"Split-half check ({info['n_groups']} overlap groups; halves of "
+        r = info["image_agreement"]
+        info["frc"] = pa.json_ready(asdict(frc))
+        text = (f"Split-half check ({info['n_groups']} independent groups; halves of "
                 f"{len(info['half_a'])} and {len(info['half_b'])} particles): image agreement "
                 f"r = {r:.3f} (descriptive, not a resolution certificate)")
+        text += (f"; XY FRC (1/7) {frc.resolution_nm:.2f} nm" if np.isfinite(frc.resolution_nm)
+                 else f"; XY FRC unavailable: {frc.status}")
+        text += f"; {info['frc_note']}"
+        if info["independence"].get("note"):
+            text += f"; {info['independence']['note']}"
         if "median_diameter_a" in info:
             text += (f"; median diameter {info['median_diameter_a']:.1f} / "
                      f"{info['median_diameter_b']:.1f} nm, inter-ring "
                      f"{info['median_inter_a']:.1f} / {info['median_inter_b']:.1f} nm")
         self._state.log(text + ".")
         self._status.setText(text + ".")
+        from minflux_viewer.ui.common.modeless import show_modeless
+
+        win = _ParticleHalfFRCWindow(frc, text)
+        show_modeless(win, self._owner if isinstance(self._owner, QWidget) else self)
+        self._half_frc_win = win
         if self._owner is not None and hasattr(self._owner, "add_particle_average_overlay"):
             record = {**prov, "split_half": pa.json_ready(info)} if prov else None
             try:
@@ -1629,15 +1830,13 @@ class ParticleAverageWindow(QDialog):
             "opened a new view.")
 
     def _on_failed(self, msg: str) -> None:
-        self._task = None
-        self._run_btn.setEnabled(True)
+        self._run_btn.setEnabled(True)                     # _task: cleared at finished
         self._state.log_progress("=" * 10 + "  FAILED  " + "=" * 10, final=True)
         self._state.status_message.emit("Particle average: failed.")
         self._status.setText(f"Averaging failed: {msg}")
 
     def _on_cancelled(self) -> None:
-        self._task = None
-        self._run_btn.setEnabled(True)
+        self._run_btn.setEnabled(True)                     # _task: cleared at finished
         self._state.log_progress("=" * 10 + "  CANCELLED  " + "=" * 10, final=True)
         self._state.status_message.emit("Particle average: cancelled.")
         self._status.setText("Averaging cancelled.")
@@ -1661,6 +1860,32 @@ class ParticleAverageWindow(QDialog):
 
     def _n_sources(self) -> int:
         return len({p.source for p in self._particles})
+
+
+class _ParticleHalfFRCWindow(QDialog):
+    """The existing FRC curve panel for a precomputed particle-half result."""
+
+    def __init__(self, result, text):
+        super().__init__()
+        from minflux_viewer.ui.analysis.precision_analysis import _frc_curve_plot
+
+        self.setWindowTitle("Particle average — split-half FRC")
+        self.resize(820, 560)
+        root = QVBoxLayout(self)
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(label)
+        root.addWidget(_frc_curve_plot(result))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.close)
+        root.addWidget(buttons)
+
+    def closeEvent(self, event) -> None:
+        from minflux_viewer.ui.common.qt_lifecycle import dispose_plot_widgets
+
+        dispose_plot_widgets(self)
+        super().closeEvent(event)
 
 
 class ParticleSaveDialog(QDialog):
@@ -1812,7 +2037,11 @@ IMAGE_COLS = [
     ("Tilt (°)", "tilt", "{:.1f}"),
     ("Ring R (nm)", "ring_radius", "{:.1f}"),
     ("Ring sep. (nm)", "ring_sep", "{:.1f}"),
+    ("Box margin (nm)", "box_margin_nm", "{:.1f}"),
+    ("Box edge", "box_edge", "{}"),
     ("Score", "score", "{:.3f}"),
+    ("LOO score", "loo_score", "{:.3f}"),
+    ("Score outlier", "score_outlier", "{}"),
     ("QC", "qc", "{}"),
     ("Flags", "flags", "{}"),
     ("Overlap", "overlap", "{}"),
@@ -1827,6 +2056,8 @@ GEOM_COLS = [
     ("Diameter (nm)", "diameter", "{:.1f}"),
     ("Inter-ring (nm)", "inter", "{:.1f}"),
     ("Rim (nm)", "rim", "{:.1f}"),
+    ("Box margin (nm)", "box_margin_nm", "{:.1f}"),
+    ("Box edge", "box_edge", "{}"),
     ("Tilt (°)", "tilt", "{:.1f}"),
     ("Phase (°)", "phase", "{:.1f}"),
     ("GoF (R²)", "gof", "{:.3f}"),
@@ -1843,7 +2074,14 @@ GEOM_COLS = [
     ("Alt ΔNLL (nats)", "alt_dnll", "{:.2f}"),
     ("Alt diameter (nm)", "alt_diameter", "{:.1f}"),
     ("Alt inter-ring (nm)", "alt_inter", "{:.1f}"),
+    ("Occupied corners", "occupied_corners", "{:d}"),
+    ("Occupancy from", "occupancy_from", "{}"),
+    ("Preferred model", "model_pref", "{}"),
+    ("ΔAICc one ring", "d_aicc_one_ring", "{:.1f}"),
+    ("ΔAICc fold − 1", "d_aicc_fold_minus", "{:.1f}"),
+    ("ΔAICc fold + 1", "d_aicc_fold_plus", "{:.1f}"),
     ("QC", "qc", "{}"),
+    ("Flags", "flags", "{}"),
     ("Overlap", "overlap", "{}"),
     ("Shared (%)", "shared_pct", "{:.0f}"),
     ("Overlaps", "overlaps", "{}"),
@@ -1852,7 +2090,8 @@ GEOM_COLS = [
 ]
 #: Text columns: shown and saved, but not offered to the numeric range filter.
 _TEXT_COLS = ("optimizer_message", "at_bound", "start", "qc", "overlap", "overlaps",
-              "ambiguous", "at_limit", "flags", "se_note")
+              "ambiguous", "at_limit", "flags", "se_note", "box_edge", "score_outlier",
+              "model_pref", "occupancy_from")
 
 
 class _SortItem(QTableWidgetItem):

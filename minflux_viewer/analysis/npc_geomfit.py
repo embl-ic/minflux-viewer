@@ -53,6 +53,7 @@ from __future__ import annotations
 import numpy as np
 
 from .geometry import rotation_a_to_b
+from .particle_quality import add_box_flag
 from .ring_axis import fit_double_ring
 
 DEFAULT_DIAMETER_BOUNDS = (60.0, 130.0)
@@ -579,7 +580,7 @@ def fit_npc_model(points, *, init_points=None, init_tid=None, subunit_init=True,
              diameter=2.0 * m["radius"], nll=float(chosen["nll"]),
              constraint_penalty=float(chosen["penalty"]), simplex_spread=chosen["spread"],
              rmse=rmse, nrmse=float(rmse / m["radius"]) if m["radius"] > 0 else float("nan"),
-             gof=gof, n=int(P.shape[0]), symmetry=int(symmetry))
+             gof=gof, n=int(P.shape[0]), symmetry=int(symmetry), n_free=int(free.sum()))
     return m
 
 
@@ -710,6 +711,267 @@ def canonical_transform_matrix(fit: dict) -> np.ndarray:
     return M
 
 
+#: A fitted corner counts as occupied when a fitted point lies within this many
+#: fitted rim widths (the corner's Gaussian sigma) of it, in 3-D.
+OCCUPANCY_RIMS = 2.0
+#: Flag "low occupancy" when fewer than this fraction of the fitted corners are
+#: occupied (fewer than 6 of 16). A flag only. Measured on real 3-D NPC data:
+#: accepted pores had a median of 9-10 of 16 corners occupied; this flags about
+#: the lowest 5 % of the densely labelled sets (half would flag about a quarter).
+QC_LOW_OCCUPANCY_FRACTION = 0.375
+
+
+def corner_occupancy(points, fit: dict) -> dict:
+    """How many of the fitted corners hold data. In the canonical frame of *fit*
+    (:func:`align_to_canonical`) a corner is occupied when at least one of
+    *points* lies within :data:`OCCUPANCY_RIMS` × rim of it. *points* are the
+    support's unit -- trace centroids (:func:`occupancy_points`), so several noisy
+    localizations of one emitter cannot support several corners. Returns
+    ``occupied``, ``upper`` and ``lower`` (per ring; both 0 for a single ring) and
+    ``corners`` (2·symmetry, or symmetry for one ring), or None values for an
+    invalid fit."""
+    none = {"occupied": None, "upper": None, "lower": None, "corners": None}
+    if not fit.get("candidate_valid"):
+        return none
+    sym = int(fit.get("symmetry", DEFAULT_SYMMETRY))
+    P = np.asarray(points, float)
+    if P.ndim != 2 or P.shape[0] == 0:
+        return none
+    P = P[np.all(np.isfinite(P[:, :3]), axis=1), :3]
+    C = npc_corner_centers(float(fit["radius"]), float(fit["inter"]), 0.0, sym)
+    if P.shape[0] == 0:
+        hit = np.zeros(C.shape[0], dtype=bool)
+    else:
+        A = align_to_canonical(P, fit, sym)
+        reach = OCCUPANCY_RIMS * max(float(fit["rim"]), 1e-3)
+        hit = (np.linalg.norm(A[:, None, :] - C[None, :, :], axis=-1) <= reach).any(axis=0)
+    return {"occupied": int(hit.sum()), "upper": int(hit[C[:, 2] > 0].sum()),
+            "lower": int(hit[C[:, 2] < 0].sum()), "corners": int(C.shape[0])}
+
+
+#: What :func:`occupancy_points` counted, as recorded in ``occupancy_from``.
+OCCUPANCY_TRACES = "trace centroids"
+OCCUPANCY_NO_TIDS = "localizations (no trace ids)"
+OCCUPANCY_BAD_TIDS = "localizations (trace ids do not match the points)"
+OCCUPANCY_INVALID_TIDS = "localizations (trace ids missing or not finite)"
+OCCUPANCY_FITTED = "fitted points (raw observations not given or not matching)"
+
+
+def _invalid_trace_ids(t: np.ndarray) -> int:
+    """How many trace ids are missing or not finite: NaN/±inf in a numeric
+    array; None, NaN or ±inf in an object array. Integer, boolean and text ids
+    are identities."""
+    if t.dtype.kind in "fc":
+        return int(np.count_nonzero(~np.isfinite(t)))
+    if t.dtype.kind != "O":
+        return 0
+    bad = 0
+    for v in t:
+        if v is None:
+            bad += 1
+            continue
+        try:
+            bad += int(not np.isfinite(v))
+        except TypeError:                     # a non-numeric id (text) is an identity
+            pass
+    return bad
+
+
+def occupancy_points(fitted, observations=None, tid=None) -> tuple[np.ndarray, str]:
+    """The points corner support is counted on, and what they are.
+
+    The unit is the **trace centroid** (one per emitter on-event), whatever the
+    likelihood fitted. *observations* / *tid* are the raw localizations behind
+    *fitted* and their trace ids. They are used only when *fitted* is verifiably
+    the same selection: the raw points themselves, or their grouping by *tid*
+    (:func:`~minflux_viewer.analysis.particle_average.collapse_traces`).
+
+    Trace centroids need a known identity for every localization. A missing or
+    non-finite id (:func:`_invalid_trace_ids`) is no identity: grouping would
+    merge all such localizations into one fictitious emitter. Such a particle is
+    counted on its raw localizations instead (:data:`OCCUPANCY_INVALID_TIDS`),
+    even when the fit used that grouping. One finite id for every localization is
+    a genuine single trace.
+
+    Otherwise the fitted points are counted, and the returned label says so: no
+    raw observations, or ones that are not the fitted data
+    (:data:`OCCUPANCY_FITTED`); raw points without trace ids
+    (:data:`OCCUPANCY_NO_TIDS`); or trace ids of the wrong length
+    (:data:`OCCUPANCY_BAD_TIDS`)."""
+    P = np.asarray(fitted, float)
+    if observations is None:
+        return P, OCCUPANCY_FITTED
+    raw = np.asarray(observations, float)
+    is_raw = raw.shape == P.shape and np.array_equal(raw, P, equal_nan=True)
+    t = None if tid is None else np.asarray(tid).ravel()
+    if t is None or raw.ndim != 2 or t.size != raw.shape[0]:
+        if not is_raw:
+            return P, OCCUPANCY_FITTED
+        return P, (OCCUPANCY_NO_TIDS if t is None else OCCUPANCY_BAD_TIDS)
+    if raw.shape[0] == 0:
+        return raw, OCCUPANCY_TRACES
+    n_invalid = _invalid_trace_ids(t)
+    # The arithmetic of particle_average.collapse_traces, without its fall-backs
+    # (here one trace is one centroid). Its fall-backs return the raw points, so
+    # trace-grouped input is either the raw points or exactly these groups (with
+    # invalid ids, numpy groups them too: that is what such a fit used).
+    try:
+        uid, inv = np.unique(t, return_inverse=True)
+    except TypeError:                         # ids that cannot be ordered (None among numbers)
+        groups = None
+    else:
+        sums = np.zeros((uid.size, raw.shape[1]), dtype=float)
+        np.add.at(sums, inv, raw)
+        counts = np.bincount(inv, minlength=uid.size).astype(float)
+        groups = sums / counts[:, None]
+    if not (is_raw or (groups is not None and groups.shape == P.shape
+                       and np.array_equal(groups, P, equal_nan=True))):
+        return P, OCCUPANCY_FITTED
+    if n_invalid or groups is None:
+        return raw, OCCUPANCY_INVALID_TIDS
+    return groups, OCCUPANCY_TRACES
+
+
+#: A model comparison is decisive when the preferred model's AICc is lower than
+#: every other compared model's by at least this much.
+AICC_DECISIVE = 2.0
+
+
+def aicc(fit: dict) -> float:
+    """Small-sample Akaike criterion of a fit: ``2k + 2·NLL + 2k(k+1)/(n−k−1)``,
+    with NLL the total negative log-likelihood (``n`` × the fit's mean ``nll``)
+    and ``k`` its free parameters (``n_free``). NaN when undefined."""
+    try:
+        k, n = int(fit["n_free"]), int(fit["n"])
+        nll = float(fit["nll"]) * n
+    except (KeyError, TypeError, ValueError):
+        return float("nan")
+    if not np.isfinite(nll) or n - k - 1 <= 0:
+        return float("nan")
+    return float(2 * k + 2 * nll + 2 * k * (k + 1) / (n - k - 1))
+
+
+#: Why a compared model has no AICc (``compare_models``' ``status``).
+CMP_OK = "ok"
+CMP_NO_FIT = "no valid fit"
+CMP_NOT_CONVERGED = "not converged"
+CMP_UNDEFINED = "AICc undefined"
+
+
+def _comparison_entry(fit: dict) -> tuple[float, str, str]:
+    """``(AICc, status, detail)`` of one compared fit. A fit that is not ``ok``
+    (:data:`CMP_NO_FIT` / :data:`CMP_NOT_CONVERGED`, *detail* the optimizer's
+    message) is an optimizer outcome, not evidence against its model; a converged
+    fit can still have no AICc (:data:`CMP_UNDEFINED`: n − k − 1 ≤ 0 or a
+    non-finite likelihood)."""
+    if not fit.get("ok"):
+        status = CMP_NOT_CONVERGED if fit.get("candidate_valid") else CMP_NO_FIT
+        return float("nan"), status, str(fit.get("optimizer_message") or "")
+    value = aicc(fit)
+    if not np.isfinite(value):
+        return float("nan"), CMP_UNDEFINED, ""
+    return value, CMP_OK, ""
+
+
+def compare_models(points, fit: dict, **fit_kw) -> dict:
+    """The given fit (two rings at its symmetry) against the alternatives, each
+    refitted to the same *points* with the same likelihood (*fit_kw*: the
+    options of the given fit):
+
+    * ``one_ring``: the inter-ring distance fixed at 0 (one parameter fewer);
+    * ``fold_minus`` / ``fold_plus``: two rings at symmetry − 1 / + 1.
+
+    Returns ``aicc`` and ``d_aicc`` (each model's AICc minus the given fit's;
+    positive favours the given fit; NaN where either is unavailable), ``labels``,
+    ``status`` / ``detail`` per model (:func:`_comparison_entry`), ``unavailable``
+    (the models without an AICc) and ``complete`` (none). ``preferred`` is the
+    lowest AICc among the available models. ``decisive`` (lower than every other
+    model by :data:`AICC_DECISIVE`) needs a **complete** comparison: a model that
+    did not converge might have been the better one, so an incomplete comparison
+    is never decisive, and ``reason`` says what is missing. It changes no
+    acceptance."""
+    sym = int(fit.get("symmetry", DEFAULT_SYMMETRY))
+    labels = {"base": f"two rings, {sym}-fold", "one_ring": f"one ring, {sym}-fold",
+              "fold_minus": f"two rings, {sym - 1}-fold",
+              "fold_plus": f"two rings, {sym + 1}-fold"}
+    alternatives = {"one_ring": dict(fit_kw, inter_bounds=(0.0, 0.0), symmetry=sym),
+                    "fold_minus": dict(fit_kw, symmetry=sym - 1),
+                    "fold_plus": dict(fit_kw, symmetry=sym + 1)}
+    if sym - 1 < 2:
+        alternatives.pop("fold_minus")
+        labels.pop("fold_minus")
+    values, status, detail = {}, {}, {}
+    values["base"], status["base"], detail["base"] = _comparison_entry(fit)
+    for key, kw in alternatives.items():
+        values[key], status[key], detail[key] = _comparison_entry(fit_npc_model(points, **kw))
+    base = values["base"]
+    missing = [k for k in values if status[k] != CMP_OK]
+    out = {"aicc": values, "labels": labels, "status": status, "detail": detail,
+           "d_aicc": {k: (v - base if np.isfinite(v) and np.isfinite(base) else float("nan"))
+                      for k, v in values.items() if k != "base"},
+           "unavailable": missing, "complete": not missing,
+           "preferred": None, "decisive": False}
+    if missing:
+        out["reason"] = "incomplete: " + "; ".join(f"{labels[k]} {status[k]}" for k in missing)
+    usable = {k: v for k, v in values.items() if status[k] == CMP_OK}
+    if not usable:
+        out["reason"] = "no compared model has an AICc"
+        return out
+    best = min(usable, key=lambda k: usable[k])
+    others = [v for k, v in usable.items() if k != best]
+    out.update(preferred=best, preferred_label=labels[best],
+               decisive=(not missing and bool(others)
+                         and min(others) - usable[best] >= AICC_DECISIVE))
+    return out
+
+
+#: Why the per-crop counts are not a population test.
+POPULATION_NOTE = ("per-crop counts: crops can share observations, and their sources' "
+                   "independence may be unknown, so they are not a test over independent pores")
+
+
+def summarize_comparisons(compared: list) -> dict:
+    """Per-crop counts over :func:`compare_models` results -- descriptive only.
+
+    * ``preferred`` / ``decisive``: over the **complete** comparisons;
+      ``incomplete``: how many lack an alternative (counted apart, never as a
+      loss for the missing model).
+    * ``coverage[key]``: per alternative, how many crops gave its AICc
+      (``available`` of ``of``), why the others did not (``unavailable``: status →
+      count) and how the available ones fell (``favours_base`` / ``favours_alternative``:
+      a lead of at least :data:`AICC_DECISIVE`; ``within`` otherwise).
+
+    No sum of AICc differences is formed: separately fitted crops are not
+    independent observations when they share localizations or their sources'
+    independence is unknown, so ``population_evidence_available`` is False and
+    ``population_note`` says why."""
+    complete = [c for c in compared if c.get("complete")]
+    prefs: dict = {}
+    for cmp in complete:
+        label = cmp.get("preferred_label") or "none available"
+        prefs[label] = prefs.get(label, 0) + 1
+    coverage = {}
+    for key in ("one_ring", "fold_minus", "fold_plus"):
+        entries = [c for c in compared if key in c.get("status", {})]
+        if not entries:
+            continue
+        d = [float(c["d_aicc"][key]) for c in entries if np.isfinite(c["d_aicc"][key])]
+        reasons: dict = {}
+        for c in entries:
+            if c["status"][key] != CMP_OK:
+                reasons[c["status"][key]] = reasons.get(c["status"][key], 0) + 1
+        coverage[key] = {"label": entries[0]["labels"][key], "available": len(d),
+                         "of": len(entries), "unavailable": reasons,
+                         "favours_base": sum(1 for v in d if v >= AICC_DECISIVE),
+                         "favours_alternative": sum(1 for v in d if v <= -AICC_DECISIVE),
+                         "within": sum(1 for v in d if abs(v) < AICC_DECISIVE)}
+    return {"compared": len(compared), "complete": len(complete),
+            "incomplete": len(compared) - len(complete), "preferred": prefs,
+            "decisive": sum(1 for c in complete if c["decisive"]),
+            "decisive_threshold_aicc": AICC_DECISIVE, "coverage": coverage,
+            "population_evidence_available": False, "population_note": POPULATION_NOTE}
+
+
 def _row(i, n, fit) -> dict:
     diagnostics = {key: fit[key] for key in (
         "candidate_valid", "converged", "optimizer_status", "optimizer_message", "nit", "nfev")}
@@ -734,8 +996,8 @@ def average_npc_geomfit(particles, *, init_particles=None, init_tids=None,
                         subunit_init=True, diameter_bounds=DEFAULT_DIAMETER_BOUNDS,
                         inter_bounds=DEFAULT_INTER_BOUNDS, rim_bounds=DEFAULT_RIM_BOUNDS,
                         tilt_max_deg=DEFAULT_TILT_MAX_DEG, symmetry=DEFAULT_SYMMETRY,
-                        min_gof=0.0, progress=None, exclude=None, uncertainty=True,
-                        **fit_kw) -> dict:
+                        min_gof=0.0, progress=None, exclude=None, uncertainty=True, crop_boxes=None,
+                        model_comparison=False, **fit_kw) -> dict:
     """Fit the canonical NPC to every particle, align accepted ones to the canonical
     frame and pool them. Returns the pooled ``points`` (+ ``average_loc``), a
     per-particle ``table`` (diameter/inter/rim/tilt/phase/gof/…), the per-particle
@@ -752,7 +1014,20 @@ def average_npc_geomfit(particles, *, init_particles=None, init_tids=None,
     With *uncertainty*, every accepted row also gets ``se_diameter`` /
     ``se_inter`` from :func:`conditional_uncertainty` -- or NaN with the reason
     in ``se_note``; the standard errors are conditional on that optimum and the
-    model."""
+    model.
+
+    Every valid fit's row gets ``occupied_corners`` (and per ring) from
+    :func:`corner_occupancy`, counted on the trace centroids of the particle's
+    raw localizations (*init_particles* / *init_tids*) whatever the likelihood
+    fitted, and ``occupancy_from`` says what was counted
+    (:func:`occupancy_points`); ``occupancy_from`` in the result counts the rows
+    per kind. Below :data:`QC_LOW_OCCUPANCY_FRACTION` the row is flagged "low
+    occupancy" -- a flag only. With *model_comparison* (off by default; about
+    four times the fitting time) every accepted row also gets
+    :func:`compare_models`' result -- ``model_pref`` (marked when incomplete or
+    not decisive) and the ``d_aicc_*`` columns -- and ``model_comparison`` holds
+    the per-crop counts (:func:`summarize_comparisons`). It never changes
+    acceptance."""
     parts = [np.asarray(p, float) for p in particles]
     excl = {int(k): str(v) or "excluded" for k, v in (exclude or {}).items()}
     bad = [k for k in excl if not 0 <= k < len(parts)]
@@ -763,6 +1038,8 @@ def average_npc_geomfit(particles, *, init_particles=None, init_tids=None,
            "n_particles": len(parts), "n_accepted": 0,
            "min_gof": float(min_gof), "mode": "geomfit", "symmetry": int(symmetry)}
     pooled, table, fits, aligned, ptransforms = [], [], [], [], []
+    compared: list = []
+    occupancy_units: dict = {}
     total = len(parts)
     for i, P in enumerate(parts, start=1):
         if progress is not None:
@@ -775,6 +1052,20 @@ def average_npc_geomfit(particles, *, init_particles=None, init_tids=None,
                             symmetry=symmetry, **fit_kw)
         fits.append(fit)
         row = _row(i, int(np.asarray(P).shape[0]), fit)
+        box = crop_boxes[i - 1] if crop_boxes is not None else None
+        add_box_flag(row, fit.get("center") if fit.get("candidate_valid") else None,
+                     fit.get("radius", float("nan")), box)
+        occ_points, occ_from = occupancy_points(P, ip, it)
+        occ = corner_occupancy(occ_points, fit)
+        row.update(occupied_corners=occ["occupied"], occupied_upper=occ["upper"],
+                   occupied_lower=occ["lower"],
+                   occupancy_from=occ_from if occ["occupied"] is not None else "")
+        if occ["occupied"] is not None:
+            occupancy_units[occ_from] = occupancy_units.get(occ_from, 0) + 1
+        if occ["occupied"] is not None and occ["occupied"] < QC_LOW_OCCUPANCY_FRACTION * occ["corners"]:
+            flags = str(row.get("flags") or "")
+            row["flags"] = ", ".join(filter(None, (
+                flags, f"low occupancy ({occ['occupied']}/{occ['corners']})")))
         row["qc"] = excl.get(i - 1, "")
         mat = None
         if fit.get("ok"):
@@ -789,11 +1080,29 @@ def average_npc_geomfit(particles, *, init_particles=None, init_tids=None,
                     se = conditional_uncertainty(P, fit)
                     row.update(se_diameter=se["se_diameter"], se_inter=se["se_inter"],
                                se_note=se.get("reason", ""))
+                if model_comparison:
+                    cmp = compare_models(P, fit, init_points=ip, init_tid=it,
+                                         subunit_init=subunit_init,
+                                         diameter_bounds=diameter_bounds,
+                                         inter_bounds=inter_bounds, rim_bounds=rim_bounds,
+                                         tilt_max_deg=tilt_max_deg, **fit_kw)
+                    compared.append(cmp)
+                    label = cmp.get("preferred_label") or "none available"
+                    if not cmp["complete"]:
+                        label += " (not decisive; " + str(cmp.get("reason", "incomplete")) + ")"
+                    elif not cmp["decisive"]:
+                        label += " (not decisive)"
+                    row["model_pref"] = label
+                    for key in ("one_ring", "fold_minus", "fold_plus"):
+                        row[f"d_aicc_{key}"] = cmp["d_aicc"].get(key, float("nan"))
         else:
             aligned.append(None)
         row.setdefault("se_diameter", float("nan"))
         row.setdefault("se_inter", float("nan"))
         row.setdefault("se_note", "")
+        row.setdefault("model_pref", "")
+        for key in ("one_ring", "fold_minus", "fold_plus"):
+            row.setdefault(f"d_aicc_{key}", float("nan"))
         # Parallel to *particles*: the accepted particle's alignment matrix, else
         # None — so the other channels pool exactly the accepted particles.
         ptransforms.append(mat)
@@ -801,6 +1110,10 @@ def average_npc_geomfit(particles, *, init_particles=None, init_tids=None,
     out["table"], out["fits"], out["aligned"] = table, fits, aligned
     out["particle_transforms"] = ptransforms
     out["n_accepted"] = len(pooled)
+    out["occupancy_from"] = occupancy_units
+    out["model_comparison"] = None
+    if model_comparison:
+        out["model_comparison"] = summarize_comparisons(compared)
     if pooled:
         out["average_loc"] = np.vstack(pooled)
         out["points"] = out["average_loc"]

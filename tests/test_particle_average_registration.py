@@ -282,3 +282,23 @@ def test_an_npc_qc_exclusion_never_trains_the_learned_reference():
     np.testing.assert_allclose([t[:3] for t in withx["transforms"][:6]],
                                [t[:3] for t in base["transforms"]], atol=1e-12)
     assert withx["score_history"] == base["score_history"]
+
+
+def test_progress_counts_the_ring_preparation():
+    """The ring preparation (~0.1 s a particle) moves the bar before alignment
+    starts; the fraction never goes back; the last call is complete."""
+    pores = [P for P, _t, _x in make_set(5, seed=8, occupancy=0.8)]
+    kw = dict(box_nm=150, pixel_nm=3, n_angles=8, sigma_nm=3, n_workers=1, correct_tilt=True,
+              tilt_axis="ring", ring_options=_RING)
+    tmpl = pa.geometry_template_image("npc", {"diameter_nm": 100.0, "corner_nm": 12.0,
+                                              "symmetry": 8}, 150, 3.0, sigma_nm=3.0)
+    for run, first_total in (
+            (lambda cb: pa.average_template_free(pores, n_iter=2, tol=0.0, progress=cb, **kw),
+             5 + 2 * 5),
+            (lambda cb: pa.average_template_provided(pores, tmpl, progress=cb, **kw), 5 + 5)):
+        calls = []
+        run(lambda d, t: calls.append((d, t)))
+        assert calls[:5] == [(i, first_total) for i in range(1, 6)]    # the preparation first
+        assert calls[-1][0] == calls[-1][1]
+        fractions = [d / t for d, t in calls]
+        assert all(b >= a for a, b in zip(fractions, fractions[1:]))

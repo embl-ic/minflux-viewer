@@ -447,7 +447,8 @@ def test_a_weakly_identified_pore_gets_no_standard_error():
     fit = gf.fit_npc_model(P, subunit_init=False, rim_bounds=(1.0, 30.0))
     assert fit["ok"] and fit["at_bound"] == ""
     se = gf.conditional_uncertainty(P, fit)
-    assert not se["available"] and "not positive definite" in se["reason"], se
+    assert not se["available"], se
+    assert any(s in se["reason"] for s in ("not positive definite", "ill-conditioned")), se
     assert np.isnan(se["se_diameter"])
 
 

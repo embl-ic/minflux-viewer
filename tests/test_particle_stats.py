@@ -25,15 +25,19 @@ def _rows(n_groups=10, per_group=2, seed=0, ambiguous=()):
 
 
 def test_run_summary_counts_what_the_table_shows():
-    rows = [{"accepted": True, "at_bound": "rim min", "overlap": "shared"},
+    rows = [{"accepted": True, "at_bound": "rim min", "overlap": "shared", "score_outlier": "yes"},
             {"accepted": True, "ambiguous": "yes", "at_limit": "yes", "overlap": "none"},
-            {"accepted": False, "qc": "compact: ring radius 7.2 nm", "overlap": "unknown"},
+            {"accepted": False, "qc": "compact: ring radius 7.2 nm", "overlap": "unknown",
+             "score_outlier": "yes"},
             {"accepted": False, "qc": "", "overlap": "duplicate"}]
     s = ps.run_summary(rows)
     assert s["counts"] == {"input": 4, "accepted": 2, "kept_out_by_checks": 1, "at_bound": 1,
                            "ambiguous": 1, "at_shift_limit": 1, "sharing_observations": 2,
-                           "overlap_unknown": 1}
+                           "overlap_unknown": 1, "z_scaling_unset": 0, "at_box_edge": 0,
+                           "score_outliers": 1,          # among the accepted rows only
+                           "low_occupancy": 0}
     assert s["text"].startswith("2 accepted / 4 input") and "1 kept out by the checks" in s["text"]
+    assert "1 score outlier(s)" in s["text"]
 
 
 def test_the_bootstrap_resamples_whole_groups_and_is_seeded():

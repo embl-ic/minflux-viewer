@@ -179,8 +179,23 @@ def _frames_from_normals(normals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return u, v
 
 
-def gen_npc(n, p, rng):
-    """NPCs on a (optionally curved) membrane. ``field_curvature`` 0→flat, 1→a
+@dataclass(frozen=True)
+class NPCLayout:
+    """Per-pore truth in nm: centres, axes, tangent frame and 16 binding sites.
+
+    ``sites`` has shape (pores, 16, 3), lower ring first; ``u``, ``v`` and
+    ``axes`` form a right-handed frame. Placement may return fewer pores than
+    requested when the field is crowded.
+    """
+    centres: np.ndarray
+    axes: np.ndarray
+    u: np.ndarray
+    v: np.ndarray
+    sites: np.ndarray
+
+
+def npc_layout(p, rng) -> NPCLayout:
+    """Place NPCs on a (optionally curved) membrane. ``field_curvature`` 0→flat, 1→a
     hemisphere over the field of view, so pores near the edge tilt toward the
     equator (axial tilt = local surface angle); ``local_tilt_deg`` adds a random
     per-NPC tilt to mimic membrane roughness. Each pore is a 8-fold two-ring."""
@@ -234,9 +249,19 @@ def gen_npc(n, p, rng):
             + sub_local[None, :, 1, None] * v[:, None, :]
             + sub_local[None, :, 2, None] * normals[:, None, :])
 
-    pore_i = rng.integers(0, n_pores, n)
+    return NPCLayout(centres=centres, axes=normals, u=u, v=v, sites=subs)
+
+
+def gen_npc(n, p, rng):
+    """Sample molecule positions from :func:`npc_layout`, with 3 nm site jitter.
+
+    Layout and sampling retain their draw order, including when ``n`` is zero.
+    """
+    layout = npc_layout(p, rng)
+    subs = layout.sites
+    pore_i = rng.integers(0, subs.shape[0], n)
     sub_i = rng.integers(0, subs.shape[1], n)
-    return subs[pore_i, sub_i] + rng.normal(0.0, 3.0, size=(n, 3))       # subunit jitter                      # subunit jitter
+    return subs[pore_i, sub_i] + rng.normal(0.0, 3.0, size=(n, 3))
 
 
 def gen_microtubule(n, p, rng):

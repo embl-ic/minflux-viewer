@@ -111,6 +111,8 @@ class ConvSegmentationWindow(QDialog):
         self._bc = LayerBrightness()
         self._model_params: dict[str, dict] = {}   # per-model param cache (persisted)
         self._active_model_key: str | None = None
+        self._box_auto = True
+        self._box_auto_updating = False
 
         self._recompute_timer = QTimer(self)
         self._recompute_timer.setSingleShot(True)
@@ -404,6 +406,7 @@ class ConvSegmentationWindow(QDialog):
         self._box_preview.setToolTip("Outline the crop box around each detection in the view.")
         self._box_preview.toggled.connect(self._draw_boxes)
         self._box_size.valueChanged.connect(lambda *_: self._draw_boxes())
+        self._box_size.valueChanged.connect(self._box_edited)
         right.addWidget(self._box_preview)
 
         self._add_btn = QPushButton("Add to Manager")
@@ -508,24 +511,47 @@ class ConvSegmentationWindow(QDialog):
                               ps.decimals, ps.step, ps.suffix)
             if ps.tooltip:
                 spin.setToolTip(ps.tooltip)
-            spin.valueChanged.connect(self._schedule_recompute)
+            spin.valueChanged.connect(self._kernel_parameter_changed)
             self._param_form.addRow(ps.label + ":", spin)
             self._param_spins[ps.name] = spin
         self._active_model_key = self._model_key()
-        # default the separation + crop-box size to the model's characteristic size
+        # Keep the separation convention; the crop follows the kernel until edited.
         self._suspend = True
         self._sep_spin.setValue(model.size(model.defaults()))
-        self._box_size.setValue(model.size(model.defaults()))
+        self._update_box_default()
         self._suspend = False
         self._ring_group.setVisible(model.ringlike)   # ring validation: ring-like only
         if not initial:
             self._schedule_recompute()
+
+    def _box_edited(self) -> None:
+        if not self._box_auto_updating and not self._suspend:
+            self._box_auto = False
+
+    def _kernel_parameter_changed(self) -> None:
+        self._update_box_default()
+        self._schedule_recompute()
+
+    def _update_box_default(self) -> None:
+        if not self._box_auto:
+            return
+        side = 100.0
+        if self._model_key() in ("ring", "disk"):
+            diameter = float(self._params()["diameter_nm"])
+            side = 5.0 * np.floor(max(100.0, 1.5 * diameter) / 5.0 + 0.5)
+        self._box_auto_updating = True
+        try:
+            self._box_size.setValue(side)
+        finally:
+            self._box_auto_updating = False
 
     # ----------------------------------------------------- persistence
     def _restore_prefs(self) -> None:
         """Restore the last-session parameters from ``state.prefs`` (or fall back
         to the built-in defaults), then build the param spins for the model."""
         cfg = dict(self._state.prefs.get("conv_segmentation", {}) or {})
+        # An explicitly saved legacy size is a user value: never silently replace it.
+        self._box_auto = bool(cfg.get("box_auto", "box_size" not in cfg))
         self._model_params = dict(cfg.get("model_params", {}) or {})
         mk = cfg.get("model")
         self._model_combo.blockSignals(True)
@@ -561,6 +587,7 @@ class ConvSegmentationWindow(QDialog):
                     chk.setChecked(bool(cfg[key]))
         finally:
             self._suspend = False
+        self._update_box_default()
 
     def _save_prefs(self) -> None:
         """Persist the current parameters to ``state.prefs`` (across sessions)."""
@@ -581,6 +608,7 @@ class ConvSegmentationWindow(QDialog):
             "max_outside": self._max_outside.value(),
             "min_support": self._min_support.value(),
             "box_size": self._box_size.value(),
+            "box_auto": self._box_auto,
             "model_params": self._model_params,
             "show_detection": self._show_detection.isChecked(),
             "show_response": self._show_response.isChecked(),

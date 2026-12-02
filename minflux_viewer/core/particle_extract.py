@@ -216,6 +216,8 @@ def extract_particles(
         state.get("overlay_transform") or state.get("render_transform_2d"))
     src_ver = (getattr(ds, "metadata", {}) or {}).get("source_version", "")
     src_name = getattr(ds, "name", "")
+    z_provenance = getattr(ds, "z_scaling_factor_provenance", {}) or {}
+    z_source = z_provenance.get("source")
 
     out: list[ParticleData] = []
     for rec in records:
@@ -227,6 +229,8 @@ def extract_particles(
             continue
         pts = coords[mask].astype(float)
         b = rectangle_bounds(rec)
+        if b is None:
+            raise ValueError("rectangle has no usable bounds")
         cx, cy = 0.5 * (b[0] + b[1]), 0.5 * (b[2] + b[3])
         z_med = float(np.median(pts[:, 2]))
         rez = pts.copy()
@@ -250,6 +254,10 @@ def extract_particles(
         meta = {
             "rezero_offset": [cx, cy, z_med],
             "z_scaling_factor": z_scaling_factor,
+            "z_scaling_source": z_source,
+            "source_num_dim": getattr(getattr(ds, "prop", None), "num_dim", None),
+            "crop_box": {"width_nm": b[1] - b[0], "height_nm": b[3] - b[2],
+                         "angle_deg": float(rec.geometry.get("angle", 0.0) or 0.0)},
             "z_scale": 1.0,
             "source_version": str(src_ver),
             "source_identity": dict(ident),

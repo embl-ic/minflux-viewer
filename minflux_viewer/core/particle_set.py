@@ -195,6 +195,15 @@ def save_particle_set(
                               dtype=str_dt)
         part_g.create_dataset("z_scaling_factor", data=_meta_col("z_scaling_factor", 1.0))
         part_g.create_dataset("z_scale", data=_meta_col("z_scale", 1.0))
+        part_g.create_dataset("z_scaling_source", dtype=str_dt,
+                              data=np.array([p.meta.get("z_scaling_source") or ""
+                                             for p in particles], dtype=object))
+        part_g.create_dataset("crop_box", dtype=str_dt,
+                              data=np.array([json.dumps(p.meta.get("crop_box"))
+                                             for p in particles], dtype=object))
+        part_g.create_dataset("source_num_dim", data=np.array([
+            np.nan if p.meta.get("source_num_dim") is None else p.meta["source_num_dim"]
+            for p in particles], dtype=float))
         rezero = np.full((K, 3), np.nan, dtype=np.float64)
         tform = np.tile(np.eye(4, dtype=np.float64), (max(K, 1), 1, 1))[:K]
         for i, p in enumerate(particles):
@@ -243,6 +252,9 @@ def load_particle_set(path: str | Path) -> list[ParticleData]:
         rezero = np.asarray(part["rezero_offset"][:]) if "rezero_offset" in part else None
         tform = np.asarray(part["transform_4x4"][:]) if "transform_4x4" in part else None
         idents = _str_list(part["source_identity"][:]) if "source_identity" in part else [""] * K
+        z_sources = _str_list(part["z_scaling_source"][:]) if "z_scaling_source" in part else [""] * K
+        crop_boxes = _str_list(part["crop_box"][:]) if "crop_box" in part else ["null"] * K
+        source_dims = np.asarray(part["source_num_dim"][:]) if "source_num_dim" in part else np.full(K, np.nan)
 
     out: list[ParticleData] = []
     for i in range(K):
@@ -259,6 +271,9 @@ def load_particle_set(path: str | Path) -> list[ParticleData]:
             "z_scaling_factor": float(z_scaling_factor[i]) if i < len(z_scaling_factor) else 1.0,
             "z_scale": float(z_scale[i]) if i < len(z_scale) else 1.0,
             "source_version": src_ver[i] if i < len(src_ver) else "",
+            "z_scaling_source": z_sources[i] or None,
+            "crop_box": _crop_box_from_json(crop_boxes[i]),
+            "source_num_dim": int(source_dims[i]) if np.isfinite(source_dims[i]) else None,
         }
         if rezero is not None and i < len(rezero):
             meta["rezero_offset"] = rezero[i].tolist()
@@ -279,6 +294,19 @@ def load_particle_set(path: str | Path) -> list[ParticleData]:
             source_row=p_rows,
         ))
     return out
+
+
+def _crop_box_from_json(text: str) -> dict | None:
+    """Optional crop geometry; malformed recorded geometry is a format error."""
+    value = json.loads(text)
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("crop_box must be a JSON object or null")
+    box = {key: float(value[key]) for key in ("width_nm", "height_nm", "angle_deg")}
+    if not np.isfinite(list(box.values())).all() or min(box["width_nm"], box["height_nm"]) <= 0:
+        raise ValueError("crop_box must have positive finite dimensions and a finite angle")
+    return box
 
 
 def _identity_from_json(text: str) -> dict:

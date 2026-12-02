@@ -30,12 +30,15 @@ groups accounts for their dependence; it does not turn the crops into an
 equally weighted population of biological pores, and it covers neither model
 bias nor selection bias. Every result says so in its ``estimand`` text.
 
-Pure NumPy; no Qt.
+Qt-free numerical diagnostics; FRC reuses the precision analysis helpers.
 """
 
 from __future__ import annotations
 
 import numpy as np
+
+from .particle_quality import QC_BOX_MARGIN_NM as QC_BOX_MARGIN_NM
+from .particle_quality import box_margin_nm as box_margin_nm
 
 #: Fewer independent overlap groups than this: no interval, no split-half.
 MIN_GROUPS = 8
@@ -66,6 +69,11 @@ def run_summary(table: list) -> dict:
         "sharing_observations": sum(1 for r in rows if r.get("overlap") in
                                     ("duplicate", "conflict", "shared", "candidate")),
         "overlap_unknown": sum(1 for r in rows if r.get("overlap") == "unknown"),
+        "z_scaling_unset": sum(1 for r in rows if r.get("z_scaling_source") == "default"
+                              and r.get("source_num_dim") == 3),
+        "at_box_edge": sum(1 for r in rows if r.get("box_edge")),
+        "score_outliers": sum(1 for r in acc if r.get("score_outlier")),
+        "low_occupancy": sum(1 for r in acc if "low occupancy" in str(r.get("flags") or "")),
     }
     parts = [f"{counts['accepted']} accepted / {counts['input']} input"]
     for key, text in (("kept_out_by_checks", "kept out by the checks"),
@@ -73,7 +81,11 @@ def run_summary(table: list) -> dict:
                       ("ambiguous", "ambiguous"),
                       ("at_shift_limit", "at the shift limit"),
                       ("sharing_observations", "share observations"),
-                      ("overlap_unknown", "overlap unknown")):
+                      ("overlap_unknown", "overlap unknown"),
+                      ("z_scaling_unset", "with an unset Z scaling factor (axial sizes apparent)"),
+                      ("at_box_edge", "ring reaches the box edge"),
+                      ("score_outliers", "score outlier(s)"),
+                      ("low_occupancy", "with low corner occupancy")):
         if counts[key]:
             parts.append(f"{counts[key]} {text}")
     return {"counts": counts, "text": " · ".join(parts)}
@@ -292,6 +304,81 @@ def image_agreement(points_a, points_b, *, box_nm: float, pixel_nm: float,
     if a.std() == 0 or b.std() == 0:
         return float("nan")
     return float(np.corrcoef(a, b)[0, 1])
+
+
+def half_frc_grid(box_nm: float, pixel_nm: float = 1.0) -> tuple[int, float]:
+    """One centred XY grid for particle-half FRC, never coarser than 1 nm.
+
+    Refuse an excessive grid rather than silently coarsen the requested pixel.
+    """
+    from .precision_calculation import FRC_MAX_IMAGE_PX
+
+    if not np.isfinite(box_nm) or box_nm <= 0:
+        raise ValueError("FRC box must be positive and finite")
+    if not np.isfinite(pixel_nm) or not 0 < pixel_nm <= 1.0:
+        raise ValueError("Particle-half FRC pixel must be in (0, 1] nm")
+    n = max(8, int(np.ceil(box_nm / pixel_nm)))
+    if n > FRC_MAX_IMAGE_PX:
+        raise ValueError(f"Particle-half FRC needs {n} pixels per side; limit is {FRC_MAX_IMAGE_PX}")
+    return n, float(box_nm / n)
+
+
+def half_frc_bytes(box_nm: float, pixel_nm: float = 1.0) -> int:
+    """Conservative grid/FFT scratch estimate, excluding input/pooled points."""
+    n, _ = half_frc_grid(box_nm, pixel_nm)
+    return int(256 * n * n + 16 * 1024**2)
+
+
+def half_frc(points_a, points_b, box_nm: float, pixel_nm: float = 1.0):
+    """XY FRC of two already formed, independently grouped particle halves.
+
+    Histogram both on the same fine grid without blur, then reuse the radial
+    FRC, smoothing and 1/7 crossing from the precision analysis. No further
+    random localization split is made. A missing crossing yields NaN, with
+    the sampling limit stated; it is not a measured resolution. This assesses
+    reconstruction agreement, not localization precision or biological truth.
+    """
+    from .precision_calculation import (
+        FRC_THRESHOLD,
+        FRCResult,
+        _frc_crossing,
+        _radial_frc,
+        _rfft_ring_index,
+        _smooth_frc,
+    )
+
+    n, pixel = half_frc_grid(box_nm, pixel_nm)
+    edges = np.linspace(-box_nm / 2, box_nm / 2, n + 1)
+    images, counts = [], []
+    for points in (points_a, points_b):
+        pts = np.asarray(points, float)
+        if pts.ndim != 2 or pts.shape[1] < 2:
+            raise ValueError("Each particle half must be an (N, 2+) point array")
+        xy = pts[:, :2]
+        ok = np.isfinite(xy).all(axis=1) & (np.abs(xy) <= box_nm / 2).all(axis=1)
+        counts.append(int(ok.sum()))
+        images.append(np.histogram2d(xy[ok, 1], xy[ok, 0], bins=(edges, edges))[0])
+    out = FRCResult(
+        freq_inv_nm=np.empty(0), frc_mean=np.empty(0), frc_std=np.empty(0),
+        threshold=FRC_THRESHOLD, resolution_nm=float("nan"), crossing_freq=float("nan"),
+        pixel_size_nm=pixel, image_px=n, n_locs=sum(counts), n_repeats=1, status="",
+        mode="particle halves", n_points=sum(counts))
+    if min(counts) < 20:
+        out.status = f"Too few points inside the FRC field: halves have {counts[0]} / {counts[1]} (need 20 each)."
+        return out
+    ring, rmax = _rfft_ring_index(n)
+    curve = _radial_frc(images[0], images[1], ring, rmax)
+    freq = np.arange(curve.size) / box_nm
+    keep = freq <= 0.8 * freq[-1]
+    out.freq_inv_nm, out.frc_mean = freq[keep], curve[keep]
+    out.frc_std = np.zeros_like(out.frc_mean)
+    qc = _frc_crossing(out.freq_inv_nm, _smooth_frc(out.frc_mean), FRC_THRESHOLD)
+    if np.isfinite(qc) and qc > 0:
+        out.crossing_freq = float(qc)
+        out.resolution_nm = float(1.0 / qc)
+    else:
+        out.status = "No 1/7 crossing within the sampled frequencies; resolution is unresolved at this sampling."
+    return out
 
 
 def split_halves(rows: list, *, seed: int = 0) -> dict:

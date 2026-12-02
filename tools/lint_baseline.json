@@ -44,11 +44,6 @@
   "minflux_viewer/analysis/npc_wanlu.py": {
    "var-annotated": 1
   },
-  "minflux_viewer/analysis/particle_fusion.py": {
-   "assignment": 1,
-   "attr-defined": 1,
-   "index": 1
-  },
   "minflux_viewer/analysis/precision_calculation.py": {
    "arg-type": 3,
    "list-item": 2,
@@ -687,10 +682,6 @@
   },
   "minflux_viewer/analysis/npc_geomfit.py": {
    "E702": 2
-  },
-  "minflux_viewer/analysis/particle_fusion.py": {
-   "E702": 3,
-   "F841": 1
   },
   "minflux_viewer/core/mfx_sequence.py": {
    "UP045": 23
