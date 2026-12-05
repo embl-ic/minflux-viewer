@@ -110,6 +110,46 @@ def test_recorder_clear_moves_only_its_cursor() -> None:
     assert [step.summary for step in recorder.steps()] == ["second"]
 
 
+def test_pause_excludes_journal_outcomes_and_resume_preserves_prior_steps():
+    journal = ProcessingJournal()
+    recorder = Recorder(journal)
+    journal.add("load", "before recording")
+    assert recorder.steps() == []
+    recorder.start(clear=False)
+    journal.add("analysis", "first")
+    recorder.stop()
+    journal.add("analysis", "while paused")
+    assert [step.summary for step in recorder.steps()] == ["first"]
+    recorder.start(clear=False)
+    recorder.start(clear=False)  # repeated Resume does not drop the active range
+    journal.add("analysis", "second")
+    recorder.stop()
+    recorder.stop()
+    assert [step.summary for step in recorder.steps()] == ["first", "second"]
+
+
+def test_clearing_journal_cannot_reassign_old_recording_ranges():
+    journal = ProcessingJournal()
+    recorder = Recorder(journal)
+    recorder.start()
+    journal.add("analysis", "old")
+    recorder.stop()
+    journal.clear()
+    for i in range(3):
+        journal.add("analysis", f"paused {i}")
+    assert recorder.steps() == []
+    recorder.start(clear=False)
+    journal.add("analysis", "new")
+    assert [step.summary for step in recorder.steps()] == ["new"]
+
+
+def test_uncompleted_command_is_labelled_as_an_attempt():
+    script = emit_script([RecordedStep(
+        summary="Export", command="actionExport", details={"attempted": True})])
+    assert "was requested" in script
+    assert "ran here" not in script
+
+
 def test_gui_class_rejects_unknown_values() -> None:
     with pytest.raises(ValueError, match="Unknown GUI class"):
         RecordedStep(gui_class="sometimes")

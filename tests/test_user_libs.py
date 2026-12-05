@@ -179,7 +179,7 @@ def test_managed_install_uses_wheel_only_pip_and_records_manifest(
 ) -> None:
     captured: list[str] = []
 
-    def fake_pip(arguments: list[str]) -> int:
+    def fake_pip(arguments: list[str]) -> user_libs._PipResult:
         captured.extend(arguments)
         target = Path(arguments[arguments.index("--target") + 1])
         package = target / "demo_package"
@@ -187,7 +187,7 @@ def test_managed_install_uses_wheel_only_pip_and_records_manifest(
         package_file = package / "__init__.py"
         package_file.write_text("", encoding="utf-8")
         _write_dist_info(target, "demo-package", "1.2.3", package_file=package_file)
-        return 0
+        return user_libs._PipResult(0)
 
     monkeypatch.setattr(user_libs, "_run_pip", fake_pip)
     prefs = {"plugin": {"installed_packages": {}, "user_lib_paths": []}}
@@ -210,6 +210,130 @@ def test_managed_install_uses_wheel_only_pip_and_records_manifest(
     ):
         assert option in captured
     assert stages[-1] == "Installed demo-package 1.2.3"
+
+
+def test_pip_hooks_and_environment_stay_out_of_viewer_across_repeated_calls(tmp_path: Path) -> None:
+    import os
+    import warnings
+
+    root = tmp_path / "pip-runtime"
+    package = root / "pip"
+    cli = package / "_internal" / "cli"
+    cli.mkdir(parents=True)
+    (package / "_vendor" / "distlib").mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    for parent in (cli, cli.parent):
+        (parent / "__init__.py").write_text("", encoding="utf-8")
+    (cli / "main.py").write_text('''
+import os
+import sys
+import warnings
+def main(args):
+    assert 'MFV_PIP_CHILD_MARKER' not in os.environ
+    os.environ['MFV_PIP_CHILD_MARKER'] = 'child'
+    def deny(event, values):
+        if event == 'os.putenv' and values[0] == b'MFV_PIP_PARENT_MARKER':
+            raise RuntimeError('pip audit hook escaped')
+    sys.addaudithook(deny)
+    warnings.showwarning = lambda *a, **k: None
+    return int(args[0])
+''', encoding="utf-8")
+    previous_warning = warnings.showwarning
+    assert user_libs._run_pip(["0"], pip_root=root).return_code == 0
+    assert user_libs._run_pip(["7"], pip_root=root).return_code == 7
+    assert warnings.showwarning is previous_warning
+    assert "MFV_PIP_CHILD_MARKER" not in os.environ
+    os.environ["MFV_PIP_PARENT_MARKER"] = "parent"
+    del os.environ["MFV_PIP_PARENT_MARKER"]
+
+
+def _diagnostic_pip(tmp_path: Path) -> Path:
+    root = tmp_path / "diagnostic-pip"
+    cli = root / "pip" / "_internal" / "cli"
+    cli.mkdir(parents=True)
+    (root / "pip" / "_vendor" / "distlib").mkdir(parents=True)
+    for package in (root / "pip", cli.parent, cli):
+        (package / "__init__.py").write_text("", encoding="utf-8")
+    (cli / "main.py").write_text('''
+import os
+import sys
+def main(args):
+    if args[0] == 'crash':
+        os._exit(23)
+    print('pip progress ' + 'x' * 100000)
+    print('ERROR: No matching distribution found for missing-package', file=sys.stderr)
+    return 1
+''', encoding="utf-8")
+    return root
+
+
+def test_spawned_pip_returns_long_output_to_parent_console_streams(tmp_path, capsys):
+    result = user_libs._run_pip(["missing-package"], pip_root=_diagnostic_pip(tmp_path))
+    captured = capsys.readouterr()
+    assert result.return_code == 1
+    assert len(result.stdout) > 65536, "Exercise a result larger than a pipe buffer"
+    assert captured.out == result.stdout
+    assert captured.err == result.stderr
+    assert "No matching distribution found for missing-package" in captured.err
+
+
+def test_child_exit_without_diagnostics_is_reported_instead_of_waiting(tmp_path, capsys):
+    result = user_libs._run_pip(["crash"], pip_root=_diagnostic_pip(tmp_path))
+    assert result.return_code == 23
+    assert "without returning diagnostics" in result.stderr
+    assert "exit code 23" in capsys.readouterr().err
+
+
+def test_managed_install_failure_includes_pips_error_tail(tmp_path, monkeypatch):
+    lines = [f"earlier output {i}" for i in range(20)]
+    lines.append("ERROR: No matching distribution found for missing-package")
+    monkeypatch.setattr(user_libs, "_run_pip",
+                        lambda args: user_libs._PipResult(1, stderr="\n".join(lines)))
+    with pytest.raises(user_libs.UserLibraryError) as caught:
+        user_libs.install_package("missing-package", target=tmp_path)
+    message = str(caught.value)
+    assert "No matching distribution found for missing-package" in message
+    assert "exit code 1" in message
+    assert "earlier output 0\n" not in message
+    assert "earlier output 19" in message
+
+
+def test_pip_output_is_returned_without_a_parent_console_on_windows(tmp_path):
+    import json
+    import subprocess
+
+    if sys.platform != "win32":
+        pytest.skip("Windows pythonw has no console streams")
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.is_file():
+        pytest.skip("pythonw is not installed")
+    root = _diagnostic_pip(tmp_path)
+    evidence = tmp_path / "output.json"
+    script = tmp_path / "capture.py"
+    script.write_text('''
+import contextlib
+import io
+import json
+import sys
+from pathlib import Path
+from minflux_viewer.core.user_libs import _run_pip
+if __name__ == '__main__':
+    no_console = sys.stdout is None and sys.stderr is None
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        result = _run_pip(['missing-package'], pip_root=sys.argv[1])
+    Path(sys.argv[2]).write_text(json.dumps({
+        'no_console': no_console, 'code': result.return_code,
+        'stdout': out.getvalue(), 'stderr': err.getvalue(),
+    }), encoding='utf-8')
+''', encoding="utf-8")
+    subprocess.run([str(pythonw), str(script), str(root), str(evidence)],
+                   check=True, timeout=30)
+    result = json.loads(evidence.read_text(encoding="utf-8"))
+    assert result["no_console"]
+    assert result["code"] == 1
+    assert result["stdout"].startswith("pip progress")
+    assert "No matching distribution found for missing-package" in result["stderr"]
 
 
 def test_remove_package_uses_record_and_updates_manifest(tmp_path: Path) -> None:

@@ -11,15 +11,19 @@ import contextlib
 import importlib
 import importlib.metadata
 import importlib.util
+import io
 import logging
+import multiprocessing
 import os
 import re
 import sys
 import sysconfig
 import threading
+import traceback
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from email.parser import Parser
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
 
@@ -352,12 +356,74 @@ def _vendored_pip_modules(pip_root: Path) -> Iterator[None]:
             sys.modules.update(saved)
 
 
-def _run_pip(args: Sequence[str], pip_root: str | Path | None = None) -> int:
-    root = Path(pip_root) if pip_root is not None else vendored_pip_dir()
-    with _vendored_pip_modules(root):
-        from pip._internal.cli.main import main as pip_main
+@dataclass(frozen=True)
+class _PipResult:
+    return_code: int
+    stdout: str = ""
+    stderr: str = ""
 
-        return int(pip_main(list(args)))
+
+def _pip_process(args: list[str], pip_root: str, result: Connection) -> None:
+    """One pip invocation owns its audit hooks, warning handlers and imports."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = 1
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try:
+            with _vendored_pip_modules(Path(pip_root)):
+                from pip._internal.cli.main import main as pip_main
+
+                code = int(pip_main(args))
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+            if isinstance(exc.code, str):
+                print(exc.code, file=stderr)
+        finally:
+            if sys.exc_info()[0] is not None:
+                traceback.print_exc(file=stderr)
+            try:
+                result.send(_PipResult(code, stdout.getvalue(), stderr.getvalue()))
+            finally:
+                result.close()
+    raise SystemExit(code)
+
+
+def _run_pip(args: Sequence[str], pip_root: str | Path | None = None) -> _PipResult:
+    root = Path(pip_root) if pip_root is not None else vendored_pip_dir()
+    # pip installs a process-wide audit hook which cannot be removed. Running
+    # it in the viewer poisons subsequent imports/installs even after restoring
+    # sys.modules. Spawn works in source and via the frozen entrypoint's
+    # freeze_support(); the package-install worker waits here, never Qt.
+    context = multiprocessing.get_context("spawn")
+    receive, send = context.Pipe(duplex=False)
+    process = context.Process(target=_pip_process, args=(list(args), str(root), send))
+    result: _PipResult | None = None
+    try:
+        process.start()
+        send.close()
+        try:
+            # Drain before joining: a long pip log can exceed the pipe buffer.
+            result = receive.recv()
+        except EOFError:
+            result = None
+        process.join()
+        if process.exitcode is None:
+            raise UserLibraryError("The package installer exited without a status")
+        if result is None:
+            result = _PipResult(process.exitcode, stderr=(
+                f"The package installer exited without returning diagnostics "
+                f"(exit code {process.exitcode}).\n"))
+        elif result.return_code != process.exitcode:
+            result = _PipResult(process.exitcode, result.stdout, result.stderr)
+        if result.stdout:
+            print(result.stdout, end="")
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr)
+        return result
+    finally:
+        receive.close()
+        send.close()
+        if process.pid is None or not process.is_alive():
+            process.close()
 
 
 def _distribution_at(target: Path, name: str) -> importlib.metadata.Distribution | None:
@@ -414,9 +480,13 @@ def install_package(
         "--disable-pip-version-check",
         "--upgrade",
     ]
-    return_code = _run_pip(arguments)
-    if return_code != 0:
-        raise UserLibraryError(f"pip could not install {requested} (exit code {return_code})")
+    pip_result = _run_pip(arguments)
+    if pip_result.return_code != 0:
+        diagnostics = pip_result.stderr.strip() or pip_result.stdout.strip()
+        lines = [line for line in diagnostics.splitlines() if line.strip()]
+        tail = "\n".join(lines[-8:])[-2000:]
+        message = f"pip could not install {requested} (exit code {pip_result.return_code})"
+        raise UserLibraryError(f"{message}\n\n{tail}" if tail else message)
 
     distribution = _distribution_at(destination, name)
     if distribution is None:

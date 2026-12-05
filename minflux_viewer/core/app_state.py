@@ -22,6 +22,7 @@ import copy
 import itertools
 import json
 import logging
+import os
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -801,6 +802,7 @@ class AppState(QObject):
 
     tracking_playhead_changed = pyqtSignal(object, object, float, object)
     colors_changed = pyqtSignal(object)  # {paths, previous, current}
+    recent_files_changed = pyqtSignal()
     #: The shared colormap list was reordered (LUT ▸ Custom ▸ Reorder…), so
     #: every long-lived colormap selector should rebuild itself.
     colormap_order_changed = pyqtSignal()
@@ -1386,8 +1388,12 @@ class AppState(QObject):
         )
 
     def _record_recent(self, path: str) -> None:
+        self.record_recent_file(path)
+
+    def record_recent_file(self, path: str) -> None:
+        """Remember an existing successfully opened/saved file for all file menus."""
         try:
-            path_obj = Path(path)
+            path_obj = Path(os.path.abspath(path))
         except (TypeError, ValueError):
             return
         if not (
@@ -1395,15 +1401,19 @@ class AppState(QObject):
             or (path_obj.is_dir() and path_obj.suffix.lower() == ".zarr")
         ):
             return
-        recent = self.prefs["file"].setdefault("recent_files", [])
-        if path in recent:
-            recent.remove(path)
+        path = str(path_obj)
+        # Compare spellings without contacting every stored volume/share or
+        # converting a mapped drive to its UNC target on the GUI thread.
+        key = os.path.normcase(path)
+        recent = [item for item in self.prefs["file"].get("recent_files", [])
+                  if isinstance(item, str) and os.path.normcase(os.path.abspath(item)) != key]
         recent.insert(0, path)
         # Remember up to MAX_RECENT_REMEMBERED silently; the menu only shows
         # ``num_file_history`` of them, so raising that preference later instantly
-        # repopulates from this store. Only successful loads reach add_dataset (the
-        # sole caller), so filter/ROI files never land here.
+        # repopulates from this store. Dataset loads and script opens/saves share
+        # this history; a failed read/write must not call this method.
         self.prefs["file"]["recent_files"] = recent[:MAX_RECENT_REMEMBERED]
         if self.prefs["file"].get("keep_last_folder", True):
             self.prefs["file"]["default_folder"] = str(path_obj.parent)
         self.save_prefs()
+        self.recent_files_changed.emit()

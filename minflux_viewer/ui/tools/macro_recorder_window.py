@@ -55,6 +55,7 @@ class MacroRecorderWindow(QWidget):
         root.setSpacing(7)
 
         controls = QHBoxLayout()
+        controls.addWidget(QLabel("Language: Python", self))
         self.record_button = QPushButton("Record", self)
         self.pause_button = QPushButton("Pause", self)
         self.clear_button = QPushButton("Clear", self)
@@ -113,7 +114,8 @@ class MacroRecorderWindow(QWidget):
         count = len(self._recorder.steps())
         mode = "Recording" if self._recorder.enabled else "Paused"
         noun = "step" if count == 1 else "steps"
-        self.status_label.setText(f"{mode} · {count} {noun}")
+        gaps = sum(line.startswith("# TODO") for line in script.splitlines())
+        self.status_label.setText(f"{mode} · {count} {noun} · {gaps} step(s) need manual code")
         self.record_button.setEnabled(not self._recorder.enabled)
         self.pause_button.setEnabled(self._recorder.enabled)
 
@@ -162,12 +164,15 @@ class MacroRecorderWindow(QWidget):
         if not target.suffix:
             target = target.with_suffix(".py")
         try:
-            target.write_text(self._script(), encoding="utf-8")
+            from minflux_viewer.core.script_files import write_script
+
+            write_script(target, self._script())
         except Exception as exc:
             QMessageBox.warning(
                 self, "Save recorded macro", f"Could not save the macro:\n{exc}"
             )
             return
+        self._state.record_recent_file(str(target))
         self._state.log(f"Saved recorded macro: {target}", "INFO")
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API

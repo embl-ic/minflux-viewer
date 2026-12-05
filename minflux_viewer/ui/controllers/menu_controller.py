@@ -1569,6 +1569,7 @@ def _record_command_action(self: MainWindow, action, key: str, meta) -> None:
         gui_class=meta.gui_class,
         command_text=label,
         command_category=meta.category,
+        attempted=not bool(meta.record),
     )
 
 

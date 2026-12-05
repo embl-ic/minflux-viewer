@@ -8,6 +8,7 @@ registries and menus; forwarding methods preserve existing callers and signals.
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 from weakref import ReferenceType
@@ -368,6 +369,7 @@ class MainWindow(QMainWindow):
         # the GUI thread, once per opened dataset, for a menu nobody had open.
         self._recent_menu_stale = False
         self._recent_menu.aboutToShow.connect(self._refresh_recent_menu_if_stale)
+        self._state.recent_files_changed.connect(self._mark_recent_menu_stale)
 
         # Remember the last plot window (render/scatter) the user focused, so the
         # LUT toolbar button targets it — clicking the toolbar activates the MAIN
@@ -418,6 +420,7 @@ class MainWindow(QMainWindow):
         # Tier-A in-app update check (opt-out via Preferences > File). Delayed so
         # it never slows startup; silent unless a newer release exists.
         self._is_shutting_down = False
+        self._quit_confirmed = False
         self._update_tasks: set = set()
         #: At most ONE processing recipe held for a dataset not yet
         #: loaded, as ``(path, payload)``. A second one replaces it, and
@@ -543,6 +546,11 @@ class MainWindow(QMainWindow):
         seq = self._event_sequence_text(event)
         if not seq:
             return super().eventFilter(obj, event)
+        editor = getattr(self, "_script_editor_win", None)
+        local_shortcut = getattr(editor, "handle_local_shortcut", None)
+        if (editor is not None and isinstance(obj, QWidget) and obj.window() is editor
+                and callable(local_shortcut) and local_shortcut(seq, event)):
+            return True
         if event.type() == QEvent.Type.ShortcutOverride:
             command = self._shortcut_command_for_sequence(seq)
             if command is not None:
@@ -2208,6 +2216,22 @@ class MainWindow(QMainWindow):
             self._toolbar_aligned = True
             QTimer.singleShot(0, self._align_toolbar_to_menu)
 
+    def close_for_update(self, launch_update: Callable[[], None]) -> bool:
+        """Resolve unsaved work before launching the updater's exit helper.
+
+        The callback must launch synchronously. A failed launch leaves this
+        window open; the immediate close after success reuses this decision.
+        """
+        editor = self._script_editor_win
+        if editor is not None and not editor.confirm_close():
+            return False
+        launch_update()
+        self._quit_confirmed = True
+        try:
+            return self.close()
+        finally:
+            self._quit_confirmed = False
+
     def closeEvent(self, event) -> None:
         """
         On shutdown, save prefs and close every child window this viewer
@@ -2216,6 +2240,11 @@ class MainWindow(QMainWindow):
         Behaviour is controlled by the pref ``file.close_paraview_on_exit``
         (default ``True``). Set it to ``False`` to let ParaView survive.
         """
+        editor = self._script_editor_win
+        if (not self._is_shutting_down and not self._quit_confirmed
+                and editor is not None and not editor.confirm_close()):
+            event.ignore()
+            return
         self._is_shutting_down = True
         from minflux_viewer.ui.common.qt_lifecycle import cleanup_callback, remove_event_filter
 

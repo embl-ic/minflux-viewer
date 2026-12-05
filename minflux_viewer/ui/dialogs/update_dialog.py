@@ -399,12 +399,28 @@ class _UpdateAvailableDialog(QDialog):
             return
         self._prepare_task = None
         try:
-            # Small, bounded authentication only: catches expiry or changed
-            # trust while the completed worker waited for GUI delivery.
-            signed_updates.verify_manifest(
-                download.manifest_bytes, download.signature,
-                tag=download.tag, current_version=download.current_version)
-            self_update.launch_prepared_update(prepared)
+            def launch():
+                # Recheck after any unsaved-work prompt as well as worker
+                # delivery: a decision can remain open until expiry.
+                signed_updates.verify_manifest(
+                    download.manifest_bytes, download.signature,
+                    tag=download.tag, current_version=download.current_version)
+                self_update.launch_prepared_update(prepared)
+
+            close_for_update = getattr(self.parentWidget(), "close_for_update", None)
+            if callable(close_for_update):
+                if not close_for_update(launch):
+                    self_update.discard_prepared_update(prepared)
+                    self._progress.hide()
+                    self._status.setText("Restart cancelled. The update was not installed.")
+                    self._status.show()
+                    if self._install_btn is not None:
+                        self._install_btn.setEnabled(True)
+                    if self._page_btn is not None:
+                        self._page_btn.setEnabled(True)
+                    return
+            else:
+                launch()
         except Exception as exc:                                  # noqa: BLE001
             self_update.discard_prepared_update(prepared)
             self._on_failed(f"Could not start the installer: {exc}")

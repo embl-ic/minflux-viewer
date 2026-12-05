@@ -161,6 +161,70 @@ def test_expiry_while_waiting_for_gui_handoff_prevents_launch(qtbot, result, tru
     dialog.close()
 
 
+@pytest.mark.parametrize("choice", [ui.QMessageBox.StandardButton.Cancel,
+                                    ui.QMessageBox.StandardButton.Discard])
+def test_unsaved_script_decision_precedes_installer_launch(qtbot, result, trusted, monkeypatch, choice):
+    from minflux_viewer.core.app_state import AppState
+    from minflux_viewer.ui.main_window import MainWindow
+
+    calls = []
+    window = MainWindow(AppState())
+    qtbot.addWidget(window)
+    editor = window.show_script_editor()
+    editor.set_script("unsaved = True")
+    editor.hide()
+
+    def decide(*args):
+        assert editor.isVisible()
+        calls.append("decision")
+        return choice
+
+    monkeypatch.setattr(ui.QMessageBox, "warning", decide)
+    monkeypatch.setattr(ui.signed_updates, "verify_manifest", lambda *a, **k: calls.append("verify"))
+    monkeypatch.setattr(ui.self_update, "launch_prepared_update", lambda value: calls.append("launch"))
+    monkeypatch.setattr(ui.self_update, "discard_prepared_update", lambda value: calls.append("discard"))
+    monkeypatch.setattr(ui.QApplication.instance(), "quit", lambda: calls.append("quit"))
+    dialog = ui._UpdateAvailableDialog(result, parent=window)
+    qtbot.addWidget(dialog)
+    task = object()
+    dialog._prepare_task = task
+    download = SimpleNamespace(manifest_bytes=b"test", signature=b"test", tag="v9.9.9", current_version="0.4.4")
+    dialog._on_prepared(task, object(), download)
+    if choice == ui.QMessageBox.StandardButton.Cancel:
+        assert calls == ["decision", "discard"]
+        assert not window._is_shutting_down
+        assert "cancelled" in dialog._status.text()
+        monkeypatch.setattr(ui.QMessageBox, "warning", lambda *a: ui.QMessageBox.StandardButton.Discard)
+        window.close()
+    else:
+        assert calls == ["decision", "verify", "launch", "quit"]
+        assert window._is_shutting_down
+    dialog.close()
+
+
+def test_failed_installer_launch_does_not_leave_quit_preapproved(qtbot, monkeypatch):
+    from minflux_viewer.core.app_state import AppState
+    from minflux_viewer.ui.main_window import MainWindow
+
+    window = MainWindow(AppState())
+    qtbot.addWidget(window)
+    editor = window.show_script_editor()
+    editor.set_script("unsaved = True")
+    monkeypatch.setattr(ui.QMessageBox, "warning", lambda *a: ui.QMessageBox.StandardButton.Discard)
+
+    def fail():
+        raise OSError("helper could not start")
+
+    with pytest.raises(OSError, match="helper could not start"):
+        window.close_for_update(fail)
+    assert not window._quit_confirmed
+    assert not window._is_shutting_down
+    monkeypatch.setattr(ui.QMessageBox, "warning", lambda *a: ui.QMessageBox.StandardButton.Cancel)
+    assert not window.close()
+    monkeypatch.setattr(ui.QMessageBox, "warning", lambda *a: ui.QMessageBox.StandardButton.Discard)
+    window.close()
+
+
 def test_manual_buttons_ignore_api_supplied_urls(qtbot, monkeypatch):
     from PyQt6.QtWidgets import QDialogButtonBox
 

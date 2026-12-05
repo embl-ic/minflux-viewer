@@ -38,6 +38,7 @@ class ProcessingJournal:
 
     def __init__(self) -> None:
         self._entries: list[JournalEntry] = []
+        self.generation = 0
 
     # ------------------------------------------------------------------
 
@@ -78,3 +79,4 @@ class ProcessingJournal:
 
     def clear(self) -> None:
         self._entries.clear()
+        self.generation += 1

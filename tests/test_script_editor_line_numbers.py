@@ -64,9 +64,9 @@ def test_open_dialog_defaults_to_project_scripts(editor_window, monkeypatch):
     def fake_get_open_file_name(_parent, _caption, directory, _file_filter):
         nonlocal selected_directory
         selected_directory = directory
-        return "", ""
+        return [], ""
 
-    monkeypatch.setattr(QFileDialog, "getOpenFileName", fake_get_open_file_name)
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", fake_get_open_file_name)
     editor_window._open_script()
 
     expected = Path(__file__).resolve().parents[1] / "scripts"

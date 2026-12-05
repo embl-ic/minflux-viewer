@@ -2,8 +2,7 @@
 
 Opening is reading, never running: a script with a syntax error, or one that
 would fail, opens exactly like a working one. A dropped folder still opens only
-its data, and one Script Editor holds one script, so a multi-script drop opens
-the first and names the rest.
+its data. Explicitly dropped scripts each open in their own editor tab.
 """
 
 from __future__ import annotations
@@ -92,7 +91,7 @@ def test_a_dropped_script_opens_in_the_editor_and_is_not_run(win, tmp_path):
     assert len(win._state.datasets) == 0
 
 
-def test_dropping_another_script_replaces_the_first_like_open(win, tmp_path):
+def test_dropping_another_script_preserves_the_first_in_a_tab(win, tmp_path):
     first = tmp_path / "first.py"
     second = tmp_path / "second.py"
     first.write_text("a = 1\n", encoding="utf-8")
@@ -105,9 +104,12 @@ def test_dropping_another_script_replaces_the_first_like_open(win, tmp_path):
     assert win._script_editor_win is editor, "one editor, reused"
     assert editor.editor.toPlainText() == "b = 2\n"
     assert editor._path == second
+    assert editor.tabs.count() == 2
+    editor.tabs.setCurrentIndex(0)
+    assert editor.editor.toPlainText() == "a = 1\n"
 
 
-def test_a_multi_script_drop_opens_the_first_and_names_the_rest(win, tmp_path):
+def test_a_multi_script_drop_opens_every_script_in_a_tab(win, tmp_path):
     paths = []
     for name in ("one.py", "two.py", "three.py"):
         path = tmp_path / name
@@ -117,12 +119,10 @@ def test_a_multi_script_drop_opens_the_first_and_names_the_rest(win, tmp_path):
     _drop(win, *paths)
 
     editor = win._script_editor_win
-    assert editor.editor.toPlainText() == "# one.py\n"
-    warnings = [m for m in _messages(win) if "one script at a time" in m]
-    assert len(warnings) == 1
-    assert "'one.py'" in warnings[0] and "'two.py'" in warnings[0] and "'three.py'" in warnings[0]
+    assert editor.tabs.count() == 3
+    assert [editor.tabs.widget(i).path for i in range(3)] == paths
     opened = [m for m in _messages(win) if m.startswith("Opened script")]
-    assert len(opened) == 1, "the Log must not claim the skipped scripts were opened"
+    assert len(opened) == 3
 
 
 def test_a_dropped_folder_opens_its_data_not_its_scripts(win, tmp_path):

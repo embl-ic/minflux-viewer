@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import contextlib
 import io
-import tokenize
+import os
 import traceback
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 from PyQt6.QtCore import QEvent, QRect, QSize, QStringListModel, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont, QFontDatabase, QPainter, QPalette, QTextCursor, QTextOption
+from PyQt6.QtGui import (
+    QAction,
+    QFont,
+    QFontDatabase,
+    QPainter,
+    QPalette,
+    QTextCursor,
+    QTextDocument,
+    QTextOption,
+)
 from PyQt6.QtWidgets import (
     QCompleter,
     QDialog,
@@ -18,20 +28,32 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QMenu,
+    QMenuBar,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from minflux_viewer import __file__ as _package_file
+from minflux_viewer.core.script_files import (
+    MACRO_MARKER,
+    SCRIPT_MARKER,
+    read_script,
+    script_kind,
+    script_marker,
+    write_script,
+)
 from minflux_viewer.scripting import install_runtime_module
 from minflux_viewer.ui.tools.console_window import ConsoleWindow
 from minflux_viewer.ui.tools.python_highlighter import PythonHighlighter
 
-_DEFAULT_SCRIPT = """import mfv
+_DEFAULT_SCRIPT = SCRIPT_MARKER + "\n" + """import mfv
 import numpy as np
 
 ds = mfv.data.active()
@@ -500,22 +522,60 @@ class _ScriptCodeEdit(QPlainTextEdit):
             block_number += 1
 
 
+class _ScriptTab(QSplitter):
+    """One document owns its text, output and execution globals."""
+
+    def __init__(self, window, text: str, name: str) -> None:
+        super().__init__(Qt.Orientation.Vertical, window)
+        self.path: Path | None = None
+        self.encoding = "utf-8"
+        self.namespace: dict[str, object] = {}
+        self.name = name
+        self.placeholder = False
+        self.editor = _ScriptCodeEdit(self)
+        self.code_document = cast(QTextDocument, self.editor.document())
+        self.editor.setPlainText(text)
+        self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.code_document.setDefaultTextOption(QTextOption(Qt.AlignmentFlag.AlignLeft))
+        self.editor.setFont(window._mono_font(10))
+        self.editor._update_line_number_area_width()
+        self.highlighter = PythonHighlighter(self.code_document, dark=self._is_dark())
+        self.editor.palette_changed.connect(self._sync_palette)
+        self.addWidget(self.editor)
+        wrap = QWidget(self)
+        layout = QVBoxLayout(wrap)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QLabel("Output", wrap))
+        self.output = QPlainTextEdit(wrap)
+        self.output.setReadOnly(True)
+        self.output.setMaximumBlockCount(5000)
+        self.output.setFont(window._mono_font(9))
+        layout.addWidget(self.output)
+        self.addWidget(wrap)
+        self.setStretchFactor(0, 3)
+        self.setStretchFactor(1, 1)
+
+    def _is_dark(self) -> bool:
+        return self.editor.palette().color(QPalette.ColorRole.Base).lightness() < 128
+
+    def _sync_palette(self) -> None:
+        self.highlighter.set_dark(self._is_dark())
+
+
 class ScriptEditorWindow(QWidget):
-    """Non-blocking Python editor with a persistent execution namespace."""
+    """Modeless Python editor with independent document tabs."""
 
     TAG = "script_editor_window"
 
     def __init__(self, state, parent=None) -> None:
-        super().__init__(parent)
+        super().__init__(None)
         self._state = state
         self._parent_window = parent
-        self._path: Path | None = None
-        #: The encoding the open file was read with, so Save writes it back the
-        #: same way (a PEP 263 declaration or a UTF-8 BOM is kept).
-        self._encoding = "utf-8"
-        self._namespace: dict[str, object] = {}
         self._force_close = False
         self._completion_prefix = ""
+        self._untitled = 0
+        self._running = False
+        self._file_actions: dict[str, QAction] = {}
 
         self.setWindowTitle("Script Editor")
         self.setWindowFlags(Qt.WindowType.Window)
@@ -524,15 +584,85 @@ class ScriptEditorWindow(QWidget):
 
         self._build_ui()
         self._install_completer()
-        self._reset_namespace()
+        self._new_tab(_DEFAULT_SCRIPT).placeholder = True
+
+    @property
+    def _tab(self) -> _ScriptTab:
+        return cast(_ScriptTab, self.tabs.currentWidget())
+
+    def _tab_at(self, index: int) -> _ScriptTab:
+        return cast(_ScriptTab, self.tabs.widget(index))
+
+    @property
+    def editor(self) -> _ScriptCodeEdit:
+        return self._tab.editor
+
+    @property
+    def output(self) -> QPlainTextEdit:
+        return self._tab.output
+
+    @property
+    def _path(self) -> Path | None:
+        return self._tab.path
+
+    @property
+    def _encoding(self) -> str:
+        return self._tab.encoding
+
+    @property
+    def _namespace(self) -> dict[str, object]:
+        return self._tab.namespace
+
+    @property
+    def _highlighter(self):
+        return self._tab.highlighter
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
+        menubar = QMenuBar(self)
+        file_menu = QMenu("File", self)
+        menubar.addMenu(file_menu)
+        for label, slot, shortcut in (
+            ("New Python Script", self._new_script, "Ctrl+N"),
+            ("New MINFLUX Script", self._new_minflux_script, "Ctrl+Shift+N"),
+            ("Open…", self._open_script, "Ctrl+O"),
+            ("Save", self._save_script, "Ctrl+S"),
+            ("Save As…", self._save_script_as, "Ctrl+Shift+S"),
+            ("Close Tab", self._close_current_tab, "Ctrl+F4"),
+        ):
+            action = QAction(label, self)
+            action.setShortcut(shortcut)
+            action.triggered.connect(slot)
+            file_menu.addAction(action)
+            self._file_actions[shortcut] = action
+        for label, slot, shortcut in (
+            ("Next Tab", self._next_tab, "Ctrl+Tab"),
+            ("Previous Tab", self._previous_tab, "Ctrl+Shift+Tab"),
+        ):
+            action = QAction(label, self)
+            action.setShortcut(shortcut)
+            action.triggered.connect(slot)
+            file_menu.addAction(action)
+            self._file_actions[shortcut] = action
+        self.recent_menu = QMenu("Open Recent Scripts", self)
+        file_menu.addMenu(self.recent_menu)
+        self.recent_menu.aboutToShow.connect(self._populate_recent_scripts)
+        self.recent_menu.setProperty("command_finder_exclude", True)
+        templates = QMenu("Templates", self)
+        menubar.addMenu(templates)
+        templates.addAction("Process Folder…", self._process_folder_template)
+        tools_menu = QMenu("Tools", self)
+        menubar.addMenu(tools_menu)
+        tools_menu.addAction("Macro Recorder…", self._show_recorder)
+        tools_menu.addAction("Python Packages / Environments…", self._show_environment_help)
+        root.setMenuBar(menubar)
+
         toolbar = QHBoxLayout()
         for label, slot in (
+            ("New", self._new_script),
             ("Run", self._run_all),
             ("Run Selection", self._run_selection),
             ("Open...", self._open_script),
@@ -546,37 +676,110 @@ class ScriptEditorWindow(QWidget):
             toolbar.addWidget(button)
         toolbar.addStretch(1)
         root.addLayout(toolbar)
+        self.tabs = QTabWidget(self)
+        self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(True)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.tabs.tabCloseRequested.connect(self._close_tab)
+        root.addWidget(self.tabs, 1)
+        self.script_status = QLabel(self)
+        self.script_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.script_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self.script_status)
 
-        splitter = QSplitter(Qt.Orientation.Vertical, self)
-        self.editor = _ScriptCodeEdit(self)
-        self.editor.setPlainText(_DEFAULT_SCRIPT)
-        self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.editor.document().setDefaultTextOption(QTextOption(Qt.AlignmentFlag.AlignLeft))
-        self.editor.setFont(self._mono_font(10))
-        self.editor._update_line_number_area_width()
-        document = self.editor.document()
-        self._highlighter = (
-            PythonHighlighter(document, dark=self._editor_is_dark())
-            if document is not None else None)
-        self.editor.palette_changed.connect(self._sync_highlighter_scheme)
-        splitter.addWidget(self.editor)
+    def _new_tab(self, text: str = "", *, name: str | None = None,
+                 modified: bool = False) -> _ScriptTab:
+        self._untitled += 1
+        tab = _ScriptTab(self, text, name or f"Untitled {self._untitled}.py")
+        tab.editor.installEventFilter(self)
+        tab.editor.textChanged.connect(self._update_title)
+        tab.code_document.modificationChanged.connect(self._update_title)
+        index = self.tabs.addTab(tab, tab.name)
+        self.tabs.setCurrentIndex(index)
+        self._reset_namespace()
+        tab.code_document.setModified(modified)
+        self._update_title()
+        return tab
 
-        output_wrap = QWidget(self)
-        output_layout = QVBoxLayout(output_wrap)
-        output_layout.setContentsMargins(0, 0, 0, 0)
-        output_layout.addWidget(QLabel("Output"))
-        self.output = QPlainTextEdit(self)
-        self.output.setReadOnly(True)
-        self.output.setMaximumBlockCount(5000)
-        self.output.setFont(self._mono_font(9))
-        self.output.setStyleSheet(
-            "QPlainTextEdit { background: #1f1f1f; color: #dddddd; border: 1px solid #999; }"
-        )
-        output_layout.addWidget(self.output)
-        splitter.addWidget(output_wrap)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 1)
-        root.addWidget(splitter, 1)
+    def _new_script(self) -> None:
+        self._new_tab()
+
+    def _new_minflux_script(self) -> None:
+        self._new_tab(_DEFAULT_SCRIPT, modified=True)
+
+    def _tab_changed(self, _index: int) -> None:
+        if self.tabs.currentWidget() is None:
+            return
+        popup = self._completer.popup()
+        if popup is not None:
+            popup.hide()
+        self._completer.setWidget(self.editor)
+        self._update_title()
+
+    def handle_local_shortcut(self, sequence: str, event) -> bool:
+        """Keep document shortcuts local when the app-wide dispatcher is active."""
+        if (event.key() == Qt.Key.Key_Backtab
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            sequence = "Ctrl+Shift+Tab"
+        action = self._file_actions.get(sequence)
+        if action is None:
+            return False
+        event.accept()
+        if event.type() == QEvent.Type.KeyPress:
+            action.trigger()
+        return True
+
+    def _discard_placeholder(self) -> None:
+        for index in range(self.tabs.count() - 1, -1, -1):
+            tab = self._tab_at(index)
+            if tab.placeholder and not tab.code_document.isModified():
+                self.tabs.removeTab(index)
+                tab.deleteLater()
+
+    def _close_current_tab(self) -> None:
+        self._close_tab(self.tabs.currentIndex())
+
+    def _next_tab(self) -> None:
+        self.tabs.setCurrentIndex((self.tabs.currentIndex() + 1) % self.tabs.count())
+
+    def _previous_tab(self) -> None:
+        self.tabs.setCurrentIndex((self.tabs.currentIndex() - 1) % self.tabs.count())
+
+    def _close_tab(self, index: int) -> None:
+        if self._running or index < 0:
+            return
+        tab = self._tab_at(index)
+        if not self._confirm_save(tab):
+            return
+        self.tabs.removeTab(index)
+        tab.deleteLater()
+        if not self.tabs.count():
+            self._new_tab().placeholder = True
+
+    def _confirm_save(self, tab: _ScriptTab) -> bool:
+        if not tab.code_document.isModified():
+            return True
+        self.tabs.setCurrentWidget(tab)
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        tab.editor.setFocus()
+        choice = QMessageBox.warning(
+            self, "Unsaved script", f"Save changes to {tab.path or tab.name}?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
+        if choice == QMessageBox.StandardButton.Save:
+            return self._save_script()
+        return choice == QMessageBox.StandardButton.Discard
+
+    def confirm_close(self) -> bool:
+        """Resolve unsaved documents before the application starts shutdown."""
+        if self._running:
+            return False
+        return all(self._confirm_save(self._tab_at(i)) for i in range(self.tabs.count()))
 
     def _editor_is_dark(self) -> bool:
         """The main window's dark-mode rule, applied to the editor background."""
@@ -596,14 +799,12 @@ class ScriptEditorWindow(QWidget):
     def _install_completer(self) -> None:
         self._completion_model = QStringListModel(self)
         self._completer = QCompleter(self._completion_model, self)
-        self._completer.setWidget(self.editor)
         self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         self._completer.activated[str].connect(self._insert_completion)
-        self.editor.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt API
-        if obj is self.editor and event.type() == QEvent.Type.KeyPress:
+        if self.tabs.currentWidget() is not None and obj is self.editor and event.type() == QEvent.Type.KeyPress:
             if self._handle_editor_key(event):
                 return True
         return super().eventFilter(obj, event)
@@ -688,8 +889,8 @@ class ScriptEditorWindow(QWidget):
 
     def _reset_namespace(self) -> None:
         mfv_module = install_runtime_module(self._state.mfv)
-        self._namespace = {
-            "__name__": "__mfv_script__",
+        self._tab.namespace = {
+            "__name__": "__main__",
             "__file__": str(self._path) if self._path else "<script-editor>",
             "mfv": mfv_module,
             "np": np,
@@ -697,18 +898,17 @@ class ScriptEditorWindow(QWidget):
         }
 
     def set_script(self, text: str, *, source_name: str | None = None) -> None:
-        """Replace the editor contents with generated or externally supplied code."""
-        self._path = None
-        self._encoding = "utf-8"
-        self.editor.setPlainText(str(text))
-        suffix = f" - {source_name}" if source_name else ""
-        self.setWindowTitle(f"Script Editor{suffix}")
-        self._reset_namespace()
+        """Open generated code in a new unsaved tab, preserving existing work."""
+        self._discard_placeholder()
+        self._new_tab(str(text), name=source_name, modified=True)
 
     def _append_output(self, text: str, *, is_err: bool = False) -> None:
-        self.output.moveCursor(QTextCursor.MoveOperation.End)
-        self.output.insertPlainText(text)
-        self.output.verticalScrollBar().setValue(self.output.verticalScrollBar().maximum())
+        self._output_to(self._tab, text, is_err=is_err)
+
+    def _output_to(self, tab: _ScriptTab, text: str, *, is_err: bool = False) -> None:
+        tab.output.moveCursor(QTextCursor.MoveOperation.End)
+        tab.output.insertPlainText(text)
+        tab.output.verticalScrollBar().setValue(tab.output.verticalScrollBar().maximum())
         ConsoleWindow.write_app_message(text, is_err=is_err, show_on_error=is_err)
 
     def _clear_output(self) -> None:
@@ -722,41 +922,65 @@ class ScriptEditorWindow(QWidget):
         code = cursor.selectedText().replace("\u2029", "\n")
         if not code.strip():
             code = self.editor.toPlainText()
-        self._execute(code)
+        self._execute(code, selection=bool(cursor.hasSelection()))
 
-    def _execute(self, code: str) -> None:
-        if not code.strip():
+    def _execute(self, code: str, *, selection: bool = False) -> None:
+        if self._running or not code.strip():
             return
+        tab = self._tab
+        tab.placeholder = False
+        self._running = True
         install_runtime_module(self._state.mfv)
-        self._namespace["__file__"] = str(self._path) if self._path else "<script-editor>"
-        self._append_output("\n>>> Running script\n")
-        stdout = _ScriptOutputStream(self._append_output, is_err=False)
-        stderr = _ScriptOutputStream(self._append_output, is_err=True)
+        filename = str(tab.path or f"<{tab.name}>")
+        tab.namespace["__file__"] = filename
+        label = f"{'selection in' if selection else 'script'} {filename}"
+        self._output_to(tab, f"\n>>> Running script: {filename}\n")
+        def append(text: str, *, is_err: bool = False) -> None:
+            self._output_to(tab, text, is_err=is_err)
+        stdout = _ScriptOutputStream(append, is_err=False)
+        stderr = _ScriptOutputStream(append, is_err=True)
+        outcome = "completed"
+        recorder = self._state.recorder
+        replay = script_marker(tab.editor.toPlainText()) == MACRO_MARKER
+        resume_recording = replay and recorder.enabled
+        if resume_recording:
+            recorder.stop()
         try:
-            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                exec(compile(code, str(self._namespace["__file__"]), "exec"), self._namespace)
+            suppression = self._state.mfv.calls.suppress() if replay else contextlib.nullcontext()
+            with suppression, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exec(compile(code, filename, "exec"), tab.namespace)
         except SystemExit as exc:
             # `sys.exit()` / `raise SystemExit` is the documented way for a
             # script to stop itself early -- a cancelled parameter dialog is the
             # usual reason. It is not a failure, so it must not be reported as a
             # traceback: that reads as a crash for something the user asked for.
-            self._append_output(_stopped_message(exc), is_err=_is_failure_exit(exc))
+            outcome = "failed" if _is_failure_exit(exc) else "stopped"
+            append(_stopped_message(exc), is_err=_is_failure_exit(exc))
         except KeyboardInterrupt:
-            self._append_output(">>> Interrupted\n", is_err=False)
+            outcome = "interrupted"
+            append(">>> Interrupted\n", is_err=False)
         except BaseException:
-            self._append_output(traceback.format_exc(), is_err=True)
+            outcome = "failed"
+            append(traceback.format_exc(), is_err=True)
         else:
-            self._append_output(">>> Done\n")
+            append(">>> Done\n")
+        finally:
+            self._running = False
+            if resume_recording:
+                recorder.start(clear=False)
+            self._state.log(f"Python {label}: {outcome}.", "ERROR" if outcome == "failed" else "INFO")
 
     def _open_script(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
+        paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Open Python script",
             str(self._path.parent if self._path else _project_scripts_directory()),
             "Python scripts (*.py);;All files (*)",
         )
-        if not path:
-            return
+        for path in paths:
+            self._open_recent_script(path)
+
+    def _open_recent_script(self, path: str) -> None:
         try:
             self.open_script_file(path)
         except (OSError, SyntaxError, UnicodeDecodeError) as exc:
@@ -771,28 +995,30 @@ class ScriptEditorWindow(QWidget):
         UTF-8 -- so a script that declares another encoding reads correctly.
         Raises ``OSError``, ``SyntaxError`` (an invalid encoding declaration)
         or ``UnicodeDecodeError``; the editor is left unchanged on failure.
-        Like *Open…*, it replaces the current text.
+        A path already open selects its tab without reloading unsaved edits.
         """
-        source = Path(path)
-        with tokenize.open(source) as handle:
-            text = handle.read()
-            encoding = handle.encoding
-        self._path = source
-        self._encoding = encoding
-        self.editor.setPlainText(text)
-        document = self.editor.document()
-        if document is not None:
-            document.setModified(False)
+        source = Path(os.path.abspath(path))
+        for index in range(self.tabs.count()):
+            tab = self._tab_at(index)
+            if tab.path == source:
+                self.tabs.setCurrentWidget(tab)
+                self._state.record_recent_file(str(source))
+                return
+        text, encoding = read_script(source)
+        self._discard_placeholder()
+        tab = self._new_tab(text)
+        tab.path, tab.encoding = source, encoding
         self._update_title()
         self._reset_namespace()
+        self._state.record_recent_file(str(source))
+        self._state.log(f"Opened script '{source.name}' in the Script Editor (not run).", "INFO")
 
-    def _save_script(self) -> None:
+    def _save_script(self) -> bool:
         if self._path is None:
-            self._save_script_as()
-            return
-        self._write_script(self._path)
+            return self._save_script_as()
+        return self._write_script(self._path)
 
-    def _save_script_as(self) -> None:
+    def _save_script_as(self) -> bool:
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Python script",
@@ -800,34 +1026,111 @@ class ScriptEditorWindow(QWidget):
             "Python scripts (*.py);;All files (*)",
         )
         if not path:
-            return
-        # The encoding stays with the text: a declaration inside the script
-        # must keep describing the bytes of every copy saved from it.
-        self._path = Path(path)
-        self._write_script(self._path)
-        self._update_title()
+            return False
+        target = Path(path)
+        if not target.suffix:
+            target = target.with_suffix(".py")
+        return self._write_script(target)
 
-    def _write_script(self, path: Path) -> None:
+    def _write_script(self, path: Path) -> bool:
+        target = Path(os.path.abspath(path))
+        for index in range(self.tabs.count()):
+            tab = self._tab_at(index)
+            if tab is not self._tab and tab.path == target:
+                QMessageBox.warning(self, "Save script", "That file is already open in another tab.")
+                return False
         try:
-            path.write_text(self.editor.toPlainText(), encoding=self._encoding)
-        except Exception as exc:
+            encoding = write_script(target, self.editor.toPlainText(), encoding=self._encoding)
+        except (OSError, UnicodeError, SyntaxError, LookupError) as exc:
             QMessageBox.critical(self, "Save script", f"Could not save script:\n{exc}")
-            return
-        self._append_output(f"Saved script: {path}\n")
+            return False
+        self._tab.path, self._tab.encoding = target, encoding
+        self._tab.placeholder = False
+        self._tab.code_document.setModified(False)
+        self._update_title()
+        self._state.record_recent_file(str(target))
+        self._state.log(f"Saved script: {target}", "INFO")
+        self._append_output(f"Saved script: {target}\n")
+        return True
 
     def _update_title(self) -> None:
-        suffix = f" - {self._path.name}" if self._path else ""
-        self.setWindowTitle(f"Script Editor{suffix}")
+        for index in range(self.tabs.count()):
+            tab = self._tab_at(index)
+            name = tab.path.name if tab.path else tab.name
+            dirty = " *" if tab.code_document.isModified() else ""
+            self.tabs.setTabText(index, name + dirty)
+            self.tabs.setTabToolTip(index, str(tab.path or tab.name))
+        if self.tabs.currentWidget() is None:
+            return
+        name = self.tabs.tabText(self.tabs.currentIndex())
+        self.setWindowTitle(f"Script Editor - {name}")
+        self.script_status.setText(f"{script_kind(self.editor.toPlainText())} · "
+                                   f"Viewer Python · {self._path or 'Not saved'}")
+        self.script_status.setToolTip(
+            "Script type is inferred from a header or API references; it is not a compatibility check. "
+            "Every tab runs in the viewer's Python environment. Modules and viewer state are shared.")
+
+    def _populate_recent_scripts(self) -> None:
+        self.recent_menu.clear()
+        prefs = self._state.prefs.get("file", {})
+        limit = max(1, int(prefs.get("num_file_history", 5) or 5))
+        paths = [path for path in prefs.get("recent_files", [])
+                 if isinstance(path, str) and Path(path).suffix.lower() == ".py"][:limit]
+        for path in paths:
+            action = QAction(path.replace("&", "&&"), self.recent_menu)
+            self.recent_menu.addAction(action)
+            action.setData(path)
+            action.triggered.connect(lambda _checked=False, p=path: self._open_recent_script(p))
+        if not paths:
+            action = QAction("(none)", self.recent_menu)
+            action.setEnabled(False)
+            self.recent_menu.addAction(action)
+
+    def _process_folder_template(self) -> None:
+        path = _project_scripts_directory() / "process_folder_template.py"
+        try:
+            text, _encoding = read_script(path)
+        except (OSError, SyntaxError, UnicodeError) as exc:
+            QMessageBox.warning(self, "Process Folder", f"Could not read the template:\n{exc}")
+            return
+        self.set_script(text, source_name="Process Folder.py")
+
+    def _show_recorder(self) -> None:
+        if self._parent_window is not None:
+            self._parent_window.show_macro_recorder()
+
+    def _show_environment_help(self) -> None:
+        import sys
+
+        self._show_text_help("Python Packages / Environments", (
+            f"Python {sys.version}\nRuntime: {sys.executable}\n\n"
+            "All tabs use this Python runtime. Each tab has its own variables; imported "
+            "modules and the live viewer are shared.\n\n"
+            "Add compatible packages (including Matplotlib) in Preferences > Plugin > "
+            "Python packages. Install required dependencies explicitly. Existing site-packages "
+            "folders must match this Python/platform. They extend this runtime, not switch it.\n\n"
+            "For plots saved to disk, select Matplotlib's Agg backend before importing pyplot. "
+            "Interactive plotting must use PyQt6 in the viewer's GUI thread.\n\n"
+            "A different venv/interpreter needs a separate process. It cannot access the live "
+            "mfv session. Exchange saved data/results; standalone minflux_viewer.api.io works "
+            "when the viewer package is installed in that environment.\n\n"
+            "For multiple source files, folder plugins with plugin.toml and relative imports "
+            "are supported. Editor tabs do not reload helper modules or change the process's "
+            "working directory. Use pathlib.Path(__file__).parent for paths beside a saved script."
+        ))
 
     def _show_api_help(self) -> None:
+        self._show_text_help("Script Editor API Help", _API_HELP)
+
+    def _show_text_help(self, title: str, content: str) -> None:
         dialog = QDialog(self)
-        dialog.setWindowTitle("Script Editor API Help")
+        dialog.setWindowTitle(title)
         dialog.resize(760, 560)
         layout = QVBoxLayout(dialog)
         text = QPlainTextEdit(dialog)
         text.setReadOnly(True)
         text.setFont(self._mono_font(10))
-        text.setPlainText(_API_HELP)
+        text.setPlainText(content)
         layout.addWidget(text)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
         buttons.rejected.connect(dialog.reject)

@@ -133,6 +133,7 @@ class CallRecorder:
         self._suppress = 0
         self._names: dict[int, str] = {}      # id(object) -> variable name
         self._counts: dict[str, int] = {}
+        self._generation: int | None = None
 
     # -- suppression ---------------------------------------------------------
 
@@ -185,6 +186,10 @@ class CallRecorder:
         recorder = getattr(facade._state, "recorder", None)
         if recorder is None or not recorder.enabled or self.suppressed():
             return
+        if self._generation != recorder.generation:
+            self._names.clear()
+            self._counts.clear()
+            self._generation = recorder.generation
 
         summary = f"mfv.{key}"
         try:

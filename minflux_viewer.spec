@@ -152,6 +152,7 @@ USE_UPX = sys.platform != "darwin"
 # Data files to bundle
 # ---------------------------------------------------------------------------
 datas = [
+    (str(ROOT / "scripts" / "process_folder_template.py"), "scripts"),
     # Application resources (icons, UI files)
     (str(ROOT / "resources"), "resources"),
     # pip must remain an ordinary on-disk package, never a frozen hidden import.

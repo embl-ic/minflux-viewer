@@ -27,7 +27,64 @@ mfv.ui.log(f"{ds.name}: {len(loc)} localizations")
   [`record`](#mfvrecord) · [`plugins`](#mfvplugins) · [`io`](#mfvio)
 - [Writing a plugin](#writing-a-plugin)
 - [Using libraries the viewer does not ship](#using-libraries-the-viewer-does-not-ship)
+- [Script Editor documents](#script-editor-documents)
+- [Folder processing and projects](#folder-processing-and-projects)
 - [Compatibility and limits](#compatibility-and-limits)
+
+---
+
+## Script Editor documents
+
+Each script opens in its own tab with independent text, undo history, output,
+source encoding and Python variables. **File > Open** accepts multiple `.py`
+files; a multi-file drop opens every explicitly named script. Opening never
+executes code, including files with syntax errors. Reopening a path selects its
+existing tab and preserves unsaved edits. Templates and recorded macros become
+new unsaved tabs. A `*` marks unsaved changes; closing a tab or quitting the app
+offers Save / Discard / Cancel. Closing just the editor window hides it and
+preserves its tabs until it is reopened.
+Ctrl+Tab / Ctrl+Shift+Tab cycle editor tabs. Unsaved-work prompts reveal a hidden
+editor; update restarts resolve those prompts before launching the installer.
+
+Successful opens and saves enter the application's file history. **File > Open
+Recent Scripts** in the editor filters that same history to Python files; the
+main **File > Open Recent** menu includes them too. Preferences > File controls
+the number shown. The Log records opens, saves and run outcomes. Run Selection
+uses the current tab's variables. `__name__` is `"__main__"`, and `__file__` is
+the saved path (or an unsaved document label). Modules and viewer state are
+shared across tabs; tabs are not separate Python environments.
+
+The status line distinguishes **Generic Python**, **MINFLUX Viewer Python** and
+**Python (type undetermined)**. It detects `mfv`/`minflux_viewer` references
+without executing the file. An explicit header also identifies a viewer script:
+
+```python
+# minflux-viewer: script
+import mfv
+```
+
+Recorded macros use `# minflux-viewer: macro`. These labels are advisory, not a
+compatibility or security check; dynamic imports can escape static detection.
+All scripts remain `.py` files and run in the current viewer's Python runtime.
+
+## Folder processing and projects
+
+**Templates > Process Folder** opens an editable copy of the bundled template.
+Replace the marked `process_one(ds, parameters, check_cancelled)` block to
+operate on each detached dataset. Discovery and processing run in a monitored
+background task; dialogs and result tables stay on the GUI thread. Update the
+operation version when changing your processing code. See [`mfv.io`](#mfvio)
+for accepted formats, resume verification and output behavior. This is a batch
+template, not a request to open every input in the viewer.
+
+For code spread across files, a [folder plugin](#tier-2--a-folder-with-a-manifest)
+already provides a manifest, entry point and relative helper imports. The
+editor can edit several of those files in tabs, but does not yet provide a
+project tree, dependency resolver or module reload system. Running an individual
+tab does not execute its plugin entry point or set up package-relative imports;
+launch the plugin through its menu. The editor does not change the process's
+working directory or import path. For a saved script's adjacent data, use
+`Path(__file__).parent` explicitly.
 
 ---
 
@@ -362,6 +419,21 @@ Python. Display-only calls can be removed with *Silent mode*; actions whose
 parameters have not yet been instrumented remain visible as `TODO` comments
 rather than becoming misleading code.
 
+The editor also opens it from **Tools > Macro Recorder**. Python is currently
+the only recording language. The status shows how many steps still need manual
+code. Pause excludes subsequent journal events; Resume preserves earlier steps.
+Create Script opens a new tab; Save adds the macro to recent scripts. Running a
+marked recorded macro in the editor suppresses recording of its synchronous
+replay, and restores the previous recording state afterwards.
+
+Coverage is deliberately explicit: applied filter bounds, recordable `mfv`
+calls and instrumented plugin outcomes can carry executable code. A menu
+request without a recorded outcome is labelled as a request, never proof that
+a cancelled dialog performed the operation. Other processing outcomes remain
+TODOs. Replay is not yet a complete capture of every GUI operation, and does
+not automatically reload the original datasets or select their channels.
+Check dataset scope and every TODO before using a recording as a batch recipe.
+
 ```python
 mfv.record.start()                     # clears and begins a new recording
 mfv.record.start(clear=False)          # resume the visible recording
@@ -576,6 +648,48 @@ automatically; add any you need explicitly. Deep-learning stacks (PyTorch,
 TensorFlow) are out of scope here: they are very large, pin their own NumPy and
 ship their own OpenMP runtime, which collides at the DLL level. Run those in a
 separate environment.
+
+### Matplotlib and separate environments
+
+Matplotlib needs compatible wheels and its additional dependencies. The managed
+installer installs one requested package without dependencies; adding only
+`matplotlib` can therefore leave imports missing. Install its required supporting
+packages explicitly or add an already complete compatible `site-packages`
+folder. The application's own NumPy keeps priority.
+Depending on the Matplotlib version, supporting packages include `pillow`,
+`contourpy`, `cycler`, `fonttools`, `kiwisolver`, `pyparsing`, `python-dateutil`
+and `six`. Follow the installed version's dependency requirements. Managed
+installation runs in a separate process so pip's import hooks stay outside the
+viewer.
+
+For a figure saved to disk, use a noninteractive backend before importing `pyplot`:
+
+```python
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+values = mfv.data.attr("efo", filtered=True)
+fig, ax = plt.subplots()
+ax.hist(values, bins=50)
+ax.set_xlabel("EFO (Hz)")
+fig.savefig("efo_histogram.png", dpi=200)
+plt.close(fig)
+```
+
+Interactive figures can use `QtAgg` with the viewer's PyQt6 binding, on the GUI
+thread; use `plt.show(block=False)` so the viewer keeps its event loop. Backend
+selection affects the shared process and should be made before creating figures.
+See the [Matplotlib backend documentation](https://matplotlib.org/stable/users/explain/backends.html).
+Development-runtime plotting checks do not establish that the managed installer
+supplies every dependency or that plotting works in a frozen executable.
+
+Adding another environment's `site-packages` extends the existing interpreter;
+it does not activate that environment. A genuinely different Python/venv must
+run as a separate process, which has no access to the live `mfv` module or its
+Qt objects. Exchange saved data/results, or install the viewer package in that
+environment and use detached `minflux_viewer.api.io`. The editor currently has
+no external-interpreter selector. See [Python's venv documentation](https://docs.python.org/3/library/venv.html).
 
 ---
 

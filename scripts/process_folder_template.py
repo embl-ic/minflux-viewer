@@ -1,3 +1,4 @@
+# minflux-viewer: script
 """
 Process Folder — CPU-only background batch template for the Script Editor.
 
@@ -6,11 +7,10 @@ and a hash-verified receipt. Existing outputs are never replaced. Resume checks
 the versioned operation, parameters, input and output bytes. Change OPERATION
 whenever you change process_one(). See the scripting reference for limits.
 """
-# `mfv` is injected by the Script Editor.
-# ruff: noqa: F821
-
 import os
 from pathlib import Path
+
+import mfv
 
 OPERATION = "process-folder-example@1"
 
@@ -85,6 +85,7 @@ def find_files(task):
     return found
 
 
+# BEGIN PER-FILE PROCESSING — replace this function with your own operation.
 def process_one(ds, parameters, check_cancelled):
     """YOUR PROCESSING GOES HERE: detached data only, no mfv.data/view/ui calls."""
     import numpy as np
@@ -98,6 +99,7 @@ def process_one(ds, parameters, check_cancelled):
         ds.filter_mask = ds.filter_mask & (np.asarray(efo) >= minimum)
     # Modify ds or return a replacement detached dataset. Call check_cancelled()
     # between expensive steps. Never access widgets or a live viewer dataset.
+# END PER-FILE PROCESSING
 
 
 def work(task):

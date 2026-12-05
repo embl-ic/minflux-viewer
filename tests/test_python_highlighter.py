@@ -193,6 +193,7 @@ def test_the_script_editor_highlights_its_document(_app):
         assert highlighter is not None
         assert highlighter.document() is editor.editor.document()
         editor.set_script("import mfv\n")
+        highlighter = editor._highlighter
         highlighter.rehighlight()
         formats = editor.editor.document().findBlockByNumber(0).layout().formats()
         assert any(r.start == 0 and r.length == len("import") for r in formats)

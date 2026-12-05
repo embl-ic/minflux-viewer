@@ -907,7 +907,6 @@ def _open_script_in_editor(self: MainWindow, path: str) -> None:
         _on_open_failed(self, decision, str(exc), report=report)
         return
     _report_open("OPENED", name, "in the Script Editor (not run)")
-    self._state.log(f"Opened script '{name}' in the Script Editor (not run).", "INFO")
     self._status_label.setText(f"Opened script {name}.")
 
 

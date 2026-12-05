@@ -159,6 +159,16 @@ def test_suppression_makes_a_plugin_one_step_not_its_internals(mfv):
     assert len(_codes(mfv)) == 1
 
 
+def test_new_recording_cannot_refer_to_variables_in_a_discarded_recording(mfv):
+    mfv.record.start()
+    roi = mfv.roi.add("oval", {"bounds": [0.0, 0.0, 4.0, 4.0]})
+    mfv.record.start()
+    mfv.roi.remove(roi)
+    mfv.record.stop()
+    assert _codes(mfv) == []
+    assert "before recording started" in mfv.record.script(header=False)
+
+
 def test_nested_calls_record_only_the_call_the_user_made(mfv):
     """``roi.crop`` uses other namespace calls internally; one step, not three."""
     mfv.record.start()

@@ -14,6 +14,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
+from .script_files import MACRO_MARKER
+
 
 class GuiClass(str, Enum):
     """Whether replaying a recorded step needs a graphical interaction."""
@@ -159,7 +161,8 @@ def _todo_line(step: RecordedStep) -> str:
         reason = "its GUI class and runnable mfv call are not declared yet"
     else:
         reason = "no runnable mfv call was recorded"
-    return f"# TODO {label}{identity} ran here, but {reason}."
+    verb = "was requested" if step.details.get("attempted") else "ran here"
+    return f"# TODO {label}{identity} {verb}, but {reason}."
 
 
 def _default_header() -> str:
@@ -168,6 +171,7 @@ def _default_header() -> str:
 
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     return (
+        f"{MACRO_MARKER}\n"
         f"# Recorded with MINFLUX Viewer {__version__} · mfv API "
         f"{__api_version__} · {stamp}\n"
         "# GUI_RESULT values reproduce accepted outcomes; review TODOs before reuse."
@@ -225,26 +229,46 @@ class Recorder:
         self._journal = journal
         self._enabled = False
         self._cursor = len(journal)
+        self._ranges: list[tuple[int, int]] = []
+        self._journal_generation = journal.generation
+        self.generation = 0
+
+    def _sync_journal(self) -> None:
+        if self._journal.generation != self._journal_generation:
+            self._ranges.clear()
+            self._cursor = 0
+            self._journal_generation = self._journal.generation
+            self.generation += 1
 
     @property
     def enabled(self) -> bool:
+        self._sync_journal()
         return self._enabled
 
     def start(self, *, clear: bool = True) -> None:
         """Start recording; by default begin a fresh visible recording."""
         if clear:
             self.clear()
+        self._sync_journal()
+        if not self._enabled:
+            self._cursor = len(self._journal)
         self._enabled = True
 
     def stop(self) -> None:
         """Pause recording without discarding the captured steps."""
-        self._enabled = False
+        self._sync_journal()
+        if self._enabled:
+            self._ranges.append((self._cursor, len(self._journal)))
+            self._enabled = False
 
     pause = stop
 
     def clear(self) -> None:
         """Forget the visible recording without deleting journal history."""
         self._cursor = len(self._journal)
+        self._ranges.clear()
+        self._journal_generation = self._journal.generation
+        self.generation += 1
 
     def append(
         self,
@@ -288,11 +312,13 @@ class Recorder:
         )
 
     def steps(self) -> list[RecordedStep]:
+        self._sync_journal()
         entries = self._journal.entries
-        start = self._cursor if self._cursor <= len(entries) else 0
+        ranges = self._ranges + ([(self._cursor, len(entries))] if self._enabled else [])
         return [
             step
-            for step in (RecordedStep.from_entry(entry) for entry in entries[start:])
+            for start, end in ranges
+            for step in (RecordedStep.from_entry(entry) for entry in entries[start:end])
             if step.structured or step.category in MACRO_CATEGORIES
         ]
 
