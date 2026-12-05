@@ -124,11 +124,11 @@ def test_every_written_format_can_be_reopened(tmp_path, fmt, loader, content):
 
 def test_npz_is_routed_to_its_own_loader():
     """`.npz` is a zip, and used to sniff as .xlsx -> the spreadsheet importer."""
-    from minflux_viewer.core.format_sniff import EXT_TO_FMT
+    from minflux_viewer.core.formats import resolve_open
     from minflux_viewer.ui.main_window import _FMT_LOADERS, _SUPPORTED_EXTS
 
     assert ".npz" in _SUPPORTED_EXTS
-    assert EXT_TO_FMT[".npz"] == "npz"
+    assert resolve_open("bundle.npz").key == "npz"
     assert _FMT_LOADERS["npz"] == "_load_npz"
 
 

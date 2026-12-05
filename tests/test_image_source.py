@@ -220,12 +220,15 @@ def test_tiff_viewer_z_range_controls_sum_selected_planes(tmp_path, _app):
         assert source.metadata.axes == "ZYX"
         assert not hasattr(window, "_z_min_spin")
         assert not hasattr(window, "_z_max_spin")
-        assert window._z_value.text() == "1-1 / 5"
-
-        window._set_z_range(1, 5, reload=True)
+        # A stack opens on its whole Z range: every plane in one XY view.
         assert window._z_value.text() == "1-5 / 5"
+        assert window._z_range_values == (1, 5)
         assert window._plane.dtype == np.int64
         assert np.all(window._plane == 150_000)
+
+        window._set_z_range(1, 1, reload=True)
+        assert window._z_value.text() == "1-1 / 5"
+        assert np.all(window._plane == 30_000)
 
         window._z_slider.set_range(2, 4, emit=True)
         assert window._z_range_values == (2, 4)
@@ -251,20 +254,32 @@ def test_large_tiff_z_projection_runs_on_background_pool(tmp_path, _app):
     )
     path = tmp_path / "large_z_stack.tif"
     tifffile.imwrite(path, stack, imagej=True, metadata={"axes": "ZYX"})
-    window = TiffViewerWindow(TiffImageSource(path))
-    try:
-        started = time.perf_counter()
-        window._set_z_range(1, 2, reload=True)
-        elapsed = time.perf_counter() - started
 
-        assert elapsed < 0.15
-        assert window._plane_task is not None
+    def wait_for_read():
         deadline = time.time() + 5.0
         while window._plane_task is not None and time.time() < deadline:
             _app.processEvents()
             time.sleep(0.01)
         assert window._plane_task is None
+
+    # The whole-Z projection a stack opens with is large here, so even the
+    # first read runs in the background: opening must not block on it.
+    started = time.perf_counter()
+    window = TiffViewerWindow(TiffImageSource(path))
+    try:
+        assert time.perf_counter() - started < 2.0
+        assert window._plane_task is not None
+        wait_for_read()
         assert np.all(window._plane == 3)
+
+        started = time.perf_counter()
+        window._set_z_range(2, 2, reload=True)
+        elapsed = time.perf_counter() - started
+
+        assert elapsed < 0.15
+        assert window._plane_task is not None
+        wait_for_read()
+        assert np.all(window._plane == 2)
     finally:
         window.close()
         _app.processEvents()

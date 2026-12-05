@@ -17,11 +17,13 @@ _FOLDER_SCAN_EXTS: tuple[str, ...] = _formats.folder_scan_extensions()
 _SCRIPT_EXTS: tuple[str, ...] = _formats.action_extensions(_formats.OpenAction.SCRIPT_EDITOR)
 
 
+#: Registry format key -> the MainWindow method that opens a dataset or table
+#: of that format (the other open actions are dispatched by action).
 _FMT_LOADERS: dict[str, str] = {
     "mat": "_load_mat", "npy": "_load_npy", "npz": "_load_npz",
-    "spreadsheet": "_load_spreadsheet",
+    "spreadsheet": "_load_spreadsheet", "csv": "_load_spreadsheet",
     "msr": "_open_msr_dialog", "tiff": "_load_tiff", "json": "_load_json",
-    "zarr": "_load_zarr",
+    "zarr": "_load_zarr", "zarr_zip": "_load_zarr",
 }
 
 

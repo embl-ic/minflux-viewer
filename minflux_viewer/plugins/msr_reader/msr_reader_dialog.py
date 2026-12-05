@@ -717,7 +717,7 @@ class MsrReaderDialog(QWidget):
         start_dir = self._last_input_dir if os.path.exists(str(self._last_input_dir)) else str(Path.home())
         single = self.mode_file.isChecked()
         if single:
-            path, _ = QFileDialog.getOpenFileName(self, "Choose an .msr file", start_dir, "Imspector .msr (*.msr);;All files (*.*)")
+            path, _ = QFileDialog.getOpenFileName(self, "Choose an .msr file", start_dir, "Imspector .msr (*.msr *.obf);;All files (*.*)")
         else:
             path = QFileDialog.getExistingDirectory(self, "Choose a folder of .msr files", start_dir)
         if path:
@@ -823,7 +823,7 @@ class MsrReaderDialog(QWidget):
         if not ipath or not os.path.exists(ipath):
             self.log("[error] set an input .msr file (or folder) first.")
             return
-        msr = ipath if os.path.isfile(ipath) else next((str(p) for p in Path(ipath).glob("*.msr")), None)
+        msr = ipath if os.path.isfile(ipath) else self._pick_msr_in_folder(ipath)
         if not msr:
             self.log("no msr file found!")
             return
@@ -856,7 +856,7 @@ class MsrReaderDialog(QWidget):
             start = str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
             self, "Select a .msr file to view content", start,
-            "Imspector .msr (*.msr);;All files (*.*)")
+            "Imspector .msr (*.msr *.obf);;All files (*.*)")
         if path:
             self._parse_specific_file(path)
 
@@ -1958,21 +1958,105 @@ class MsrReaderDialog(QWidget):
         return p.parent if p.is_file() else p
 
     def _find_msr_files(self, path_str: str, recursive: bool | None = None):
-        """``.msr`` files under *path_str*, optionally including sub-folders.
+        """``.msr``/``.obf`` files under *path_str*, optionally including sub-folders."""
+        scan = self._scan_msr_folder(path_str, recursive)
+        return scan.files if scan is not None else []
 
-        Case-insensitive on the suffix rather than globbing both cases, so a
-        case-insensitive filesystem cannot yield the same file twice.
+    def _scan_msr_folder(self, path_str: str, recursive: bool | None = None):
+        """The batch search of *path_str*'s folder (``None`` if it is not one).
+
+        By the declared batch policy (``core.folder_policy.MSR_READER_BATCH``):
+        case-insensitive on the suffix, so a case-insensitive filesystem cannot
+        yield the same file twice; system files (macOS ``._*`` companions
+        among them) skipped; links not followed. What was skipped is recorded
+        in the Console. A search stopped at the policy's entry limit says so in
+        the Log and the Console: its list of files is incomplete
+        (``scan.truncated``), and the caller must not treat it as the folder.
         """
+        from minflux_viewer.core.folder_policy import MSR_READER_BATCH, scan_folder
+        from minflux_viewer.core.open_resolution import report
+
         if recursive is None:
             recursive = bool(getattr(self, "recursive_check", None)
                              and self.recursive_check.isChecked())
         folder = self._batch_root(path_str)
         if not folder.is_dir():
-            return []
-        entries = folder.rglob("*") if recursive else folder.glob("*")
-        return sorted(
-            entry for entry in entries
-            if entry.is_file() and entry.suffix.lower() == ".msr")
+            return None
+        policy = MSR_READER_BATCH
+        scan = scan_folder(folder, policy, depth=None if recursive else 1)
+        for line in scan.skipped_summary():
+            report("SKIPPED", folder, line)
+        if scan.truncated:
+            note = (f"the search stopped at the {policy.max_entries:,}-entry limit; "
+                    f"the list of .msr files ({len(scan.files)} so far) is incomplete")
+            report("SKIPPED", folder, note)
+            self.log(f"[batch] {folder}: {note}.")
+        return scan
+
+    def _confirm_partial_batch(self, folder: Path, found: int) -> bool:
+        """Ask before exporting from a search that stopped at its entry limit."""
+        from minflux_viewer.core.folder_policy import MSR_READER_BATCH
+
+        answer = QMessageBox.question(
+            self, "Incomplete search",
+            f"The search of\n{folder}\nstopped at {MSR_READER_BATCH.max_entries:,} "
+            f"entries, so it may hold more .msr files than the {found} found.\n\n"
+            f"Export only these {found}?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _pick_msr_in_folder(self, folder: str) -> str | None:
+        """The one ``.msr`` to parse from a folder given in single-file mode.
+
+        Exactly one file is parsed directly; with several the user chooses
+        (``core.folder_policy.MSR_READER_PICK``) rather than the first being
+        taken silently -- and so with one, too, when the search stopped at its
+        entry limit and others may be beyond it.
+        """
+        from minflux_viewer.core.folder_policy import MSR_READER_PICK, scan_folder
+        from minflux_viewer.core.open_resolution import report
+
+        scan = scan_folder(folder, MSR_READER_PICK)
+        files = scan.files
+        if scan.truncated:
+            note = (f"the search stopped at the {MSR_READER_PICK.max_entries:,}-entry "
+                    f"limit; {len(files)} .msr file(s) found so far")
+            report("SKIPPED", folder, note)
+            self.log(f"[parse] {folder}: {note}.")
+        if not files and not scan.truncated:
+            return None
+        if len(files) == 1 and not scan.truncated:
+            return str(files[0])
+        title = (f"'{Path(folder).name}' holds {len(files)} .msr files — choose one"
+                 if not scan.truncated else
+                 f"'{Path(folder).name}' holds too many entries to search — choose a .msr file")
+        path, _ = QFileDialog.getOpenFileName(
+            self, title, str(folder), "Imspector .msr (*.msr *.obf);;All files (*.*)")
+        if not path:
+            self.log(f"[parse] no file chosen from the {len(files)} in {folder}.")
+        return path or None
+
+    def _batch_output_outside_input(self, in_root: Path, out_dir: str) -> bool:
+        """A recursive batch refuses an output folder inside its input tree:
+        the next run would search this run's exports as input
+        (``core.folder_policy.MSR_READER_BATCH``)."""
+        try:
+            out_root = Path(out_dir).resolve()
+            source = Path(in_root).resolve()
+        except OSError:
+            return True
+        if out_root != source and not out_root.is_relative_to(source):
+            return True
+        self.log(f"[batch] refused: the output folder {out_root} is inside the "
+                 f"input folder {source}, which is searched with its sub-folders.")
+        QMessageBox.warning(
+            self, "Output inside the input folder",
+            f"The output folder is inside the input folder, and the search includes "
+            f"sub-folders:\n{out_root}\n\nA later run would read this run's exports "
+            "as input. Choose an output folder outside the input folder, or untick "
+            "“recursive”.")
+        return False
 
     def _batch_output_dir(self, out_root: Path, msr_path: Path,
                           in_root: Path, reproduce_tree: bool) -> Path:
@@ -2623,15 +2707,30 @@ class MsrReaderDialog(QWidget):
         recursive = bool(self.recursive_check.isChecked())
         reproduce_tree = bool(self.reproduce_tree_check.isChecked())
         in_root = self._batch_root(ipath)
-        files = self._find_msr_files(ipath, recursive)
+        scan = self._scan_msr_folder(ipath, recursive)
+        files = scan.files if scan is not None else []
+        if scan is not None and scan.truncated and files:
+            # A partial list must not pass for the folder's contents: the
+            # export would look complete while files were never searched.
+            if not self._confirm_partial_batch(in_root, len(files)):
+                self.log(f"[batch] cancelled: the search of {in_root} was incomplete.")
+                return
+            self.log(f"[batch] exporting the {len(files)} file(s) of an incomplete "
+                     "search, as confirmed.")
         if not files:
             where = "folder and its sub-folders" if recursive else "folder"
             hint = "" if recursive else (
                 "\n\nThe search is not recursive. Tick “recursive” next to the "
                 "input field to include sub-folders.")
+            if scan is not None and scan.truncated:
+                hint = ("\n\nThe search stopped at its entry limit, so the rest of "
+                        "the folder was not searched.")
             message = (f"No .msr files were found in the {where}:\n{in_root}{hint}")
             self.log(f"[batch] no .msr files found in the {where}: {in_root}")
             QMessageBox.warning(self, "Nothing to export", message)
+            return
+
+        if recursive and not self._batch_output_outside_input(in_root, out_dir):
             return
 
         mfx_sel_global, mbm_sel_global = self._derive_global_field_filters()

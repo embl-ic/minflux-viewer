@@ -41,6 +41,7 @@ def load_dataset(path: str | Path, *, apply_sidecar: bool = False) -> MinfluxDat
     if reader is None or not source.is_file():
         raise ValueError("Single-dataset I/O supports NPY, NPZ, MAT, JSON, delimited tables and dataset Zarr; "
                          "MSR and multi-member projects require explicit acquisition selection.")
+    _refuse_mislabelled(source)
     dataset = reader(source, apply_sidecar=False)
     if apply_sidecar:
         import json
@@ -66,6 +67,21 @@ def load_dataset(path: str | Path, *, apply_sidecar: bool = False) -> MinfluxDat
                 raise ValueError("Recipe could not be fully restored: " + "; ".join(warnings))
     _require_filter_inputs(dataset)
     return dataset
+
+
+def _refuse_mislabelled(source: Path) -> None:
+    """A script names the file it means, so a content that contradicts the
+    extension is an error that says what the file is -- never a silent switch
+    of reader, unlike the interactive open (``core.open_resolution``)."""
+    from .format_sniff import KIND_LABELS
+    from .open_resolution import contradicting_kind, extension_of
+
+    kind = contradicting_kind(source)
+    if kind is not None:
+        raise ValueError(
+            f"'{source.name}' is named {extension_of(source)} but its content is "
+            f"{KIND_LABELS.get(kind, kind)}; rename it, or load it with the reader "
+            "for what it is.")
 
 
 def _require_filter_inputs(dataset: MinfluxDataset) -> None:

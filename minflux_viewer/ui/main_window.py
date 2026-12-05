@@ -75,6 +75,7 @@ from ..core.app_state import AppState
 from ..core.dataset_key import DatasetKey
 
 if TYPE_CHECKING:
+    from minflux_viewer.core.open_resolution import OpenDecision
     from minflux_viewer.ui.roi.wand_dialog import MagicWandDialog
     from minflux_viewer.ui.settings.preferences_dialog import PreferencesDialog
     from minflux_viewer.ui.tools.command_finder import SearchLineEdit
@@ -97,6 +98,11 @@ def startup_paths_from_argv(args) -> list[str]:
     Before this, the startup loop matched only ``.mat/.npy/.csv/.msr`` and
     passed each straight to ``_route_file``, so ``minflux-viewer data.json``
     and ``minflux-viewer some_folder/`` silently opened nothing.
+
+    An **existing file of any other type** is passed on as well, as a drop
+    would be: the router identifies it by its content or says in the Log why
+    it was not opened, instead of the argument vanishing. A missing path is
+    kept only with a supported extension (the loader then reports it).
     """
     paths: list[str] = []
     for arg in args:
@@ -106,7 +112,7 @@ def startup_paths_from_argv(args) -> list[str]:
         candidate = Path(text)
         suffix = candidate.suffix.lower()
         # A ``.zarr`` store is a directory, so check the suffix before is_dir().
-        if suffix in _SUPPORTED_EXTS or candidate.is_dir():
+        if suffix in _SUPPORTED_EXTS or candidate.is_dir() or candidate.is_file():
             paths.append(text)
     return paths
 
@@ -228,6 +234,10 @@ class MainWindow(QMainWindow):
     _regroup_declined: set[str]
     _file_io_tasks: list[BackgroundTask]
     _zarr_io_tasks: list[BackgroundTask]
+    # How the file being dispatched is opened (by extension or by content),
+    # so its route's failure can be checked once (file_open_controller).
+    _next_open_decision: OpenDecision | None
+    _open_in_progress: OpenDecision | None
     _sim_bead_spec: tuple[np.ndarray, dict, list] | None
     _roi_tool_buttons: dict
     _wand_dialog: MagicWandDialog | None
@@ -678,22 +688,84 @@ class MainWindow(QMainWindow):
         from minflux_viewer.ui.controllers import file_open_controller as controller
         return controller._route_file(self, path)
 
+    def _act_on_decision(self, decision) -> None:
+        'Open, or report, what plan_open or a rescue decided.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._act_on_decision(self, decision)
+
+    def _dispatch_decision(self, decision) -> None:
+        '_dispatch_open carrying the decision, so a failure knows how it was opened.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._dispatch_decision(self, decision)
+
+    def _take_decision(self, path: str, spec):
+        'The decision handed to _dispatch_open for path, or a by-extension one.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._take_decision(self, path, spec)
+
+    def _current_decision(self, path: str):
+        'The decision being dispatched for path, for its route to report failure.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._current_decision(self, path)
+
+    def _opened_by_content(self, path: str) -> str | None:
+        'The content kind path is being opened by (a rescue), else None.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._opened_by_content(self, path)
+
+    def _on_open_failed(self, decision, message: str, report=None) -> None:
+        'Every open route ends here on failure: one content check, then one error.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._on_open_failed(self, decision, message, report)
+
+    def _load_failed_after_open(self, name: str, message: str) -> None:
+        'A failure after the file was read: its Console record and the one error.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._load_failed_after_open(self, name, message)
+
+    def _open_filter_preset(self, path: str) -> bool:
+        "Check a filter preset, then append its rows to the active dataset's filter."
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._open_filter_preset(self, path)
+
     def _classify_json_in_background(self, path: str, *,
-                                     folder_drop: bool = False, target=None) -> None:
+                                     folder_drop: bool = False, target=None,
+                                     origin=None) -> None:
         'Finish classifying a .json the bounded fast path could not decide.'
         from minflux_viewer.ui.controllers import file_open_controller as controller
-        return controller._classify_json_in_background(self, path, folder_drop=folder_drop, target=target)
+        return controller._classify_json_in_background(self, path, folder_drop=folder_drop, target=target, origin=origin)
 
     def _on_json_classified(self, path: str, spec, *,
-                            folder_drop: bool = False, target=None) -> None:
+                            folder_drop: bool = False, target=None,
+                            origin=None) -> None:
         'Open a .json once the background classification has decided its kind.'
         from minflux_viewer.ui.controllers import file_open_controller as controller
-        return controller._on_json_classified(self, path, spec, folder_drop=folder_drop, target=target)
+        return controller._on_json_classified(self, path, spec, folder_drop=folder_drop, target=target, origin=origin)
 
     def _dispatch_open(self, path: str, spec) -> None:
         'Open path as the format spec the registry resolved it to.'
         from minflux_viewer.ui.controllers import file_open_controller as controller
         return controller._dispatch_open(self, path, spec)
+
+    def _run_route(self, path: str, spec) -> None:
+        'Start the route (loader, reader, viewer) of the format spec.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._run_route(self, path, spec)
+
+    def _open_folder(self, folder: Path) -> None:
+        'Open the data in a dropped or named folder, by its declared policy.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._open_folder(self, folder)
+
+    def _confirm_folder_open(self, folder: Path, count: int) -> bool:
+        'Ask before a folder drop opens more than the policy limit.'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._confirm_folder_open(self, folder, count)
+
+    def _load_image(self, path: str, kind: str = "tiff") -> None:
+        'Open an image file in the standalone image viewer (never a dataset).'
+        from minflux_viewer.ui.controllers import file_open_controller as controller
+        return controller._load_image(self, path, kind)
 
     def _route_path(self, path: str) -> None:
         'Route a path that may be a file OR a directory.'

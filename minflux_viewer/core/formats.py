@@ -51,6 +51,7 @@ __all__ = [
     "roi_extensions",
     "drop_on_dataset_extensions",
     "resolve_open",
+    "ContentTarget",
     "writer_for",
 ]
 
@@ -187,7 +188,9 @@ FORMATS: tuple[FormatSpec, ...] = (
               "picker under the same .csv extension.",
     ),
     FormatSpec(
-        "msr", "Imspector file (.msr)", (".msr",), OpenAction.MSR_READER,
+        # ``.obf`` is the same OBF container Imspector also writes under that
+        # name; it is read the same way. Writing always uses ``.msr``.
+        "msr", "Imspector file (.msr)", (".msr", ".obf"), OpenAction.MSR_READER,
         writable=True, raw_only=True, default_offered=False, sniff_key="msr",
         writer="minflux_viewer.msr.writer:write_datasets_msr",
         notes="Opening goes through the MSR reader, unless the file carries our "
@@ -209,11 +212,39 @@ FORMATS: tuple[FormatSpec, ...] = (
         writable=False, sniff_key="npz",
         notes="Retired as a save format; the reader stays so existing files open.",
     ),
+    # --- pixel images: shown in the image viewer, never datasets --------------
+    # Viewing only. Anything more (processing, measuring, other vendor formats)
+    # belongs in Fiji or napari. A folder drop opens data, so images in a
+    # dropped folder are listed in the Log, not opened one window each.
     FormatSpec(
         "tiff", "TIFF image", (".tif", ".tiff"), OpenAction.IMAGE_VIEWER,
-        sniff_key="tiff", drop_on_dataset=True,
+        sniff_key="tiff", drop_on_dataset=True, folder_scan=False,
         notes="Images are not datasets. Dropped on a dataset row it becomes a "
               "confocal channel instead.",
+    ),
+    FormatSpec(
+        "raster_image", "PNG / JPEG / BMP / GIF / WebP image",
+        (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"), OpenAction.IMAGE_VIEWER,
+        folder_scan=False,
+        notes="Read by Qt's image reader (core.raster_image_source): one plane, "
+              "grey or colour, 8 or 16 bit. No pixel size is taken from these "
+              "files -- their resolution tags describe printing, not the sample.",
+    ),
+    FormatSpec(
+        "hdf5_image", "HDF5 image (.h5 / .hdf5 / Imaris .ims)",
+        (".h5", ".hdf5", ".ims"), OpenAction.IMAGE_VIEWER,
+        folder_scan=False,
+        notes="core.hdf5_image_source: an Imaris file shows its full-resolution "
+              "image with its channels and voxel size; any other HDF5 file lists "
+              "its numeric arrays of two or more dimensions as series.",
+    ),
+    FormatSpec(
+        "vector_image", "SVG / PDF drawing (preview)",
+        (".svg", ".svgz", ".pdf"), OpenAction.IMAGE_VIEWER,
+        folder_scan=False,
+        notes="core.vector_image_source: Qt's SVG and PDF readers draw a pixel "
+              "preview on white; each PDF page is a series, drawn when shown. A "
+              "preview only -- zooming enlarges its pixels.",
     ),
     # --- things that act on an existing dataset ---------------------------
     FormatSpec(
@@ -281,6 +312,21 @@ UNDETERMINED = FormatSpec(
     "undetermined_json", "JSON (not yet classified)", (".json",), OpenAction.UNDETERMINED,
     readable=False,
 )
+
+
+@dataclass(frozen=True)
+class ContentTarget:
+    """A file handed to a content predicate as if it had *extension*.
+
+    What :func:`resolve_open` gives a shared extension's predicates when it
+    resolves a file by its content (``extension=``): a CSV bead table named
+    ``.mat`` must be read by the CSV reader there, not by its name's. A
+    predicate that does not take one answers "not this kind" (``TypeError``).
+    The ``.json`` predicates get the probe of the file instead.
+    """
+
+    path: Path
+    extension: str
 
 
 def normalize_path(key: str, path) -> Path:
@@ -407,7 +453,8 @@ def _load_predicate(dotted: str):
     return getattr(import_module(module_name), attr)
 
 
-def resolve_open(path, *, deep: bool = False) -> FormatSpec | None:
+def resolve_open(path, *, deep: bool = False,
+                 extension: str | None = None) -> FormatSpec | None:
     """The format a path should be opened as, or ``None`` if unsupported.
 
     Candidates sharing the extension are probed in ``detect_order``; a spec with
@@ -419,12 +466,20 @@ def resolve_open(path, *, deep: bool = False) -> FormatSpec | None:
     cannot decide, the answer is :data:`UNDETERMINED` -- never a guess -- and
     ``deep=True`` reads further until it can (``json_probe.deep_probe_json``),
     which the application does off the UI thread.
+
+    *extension* resolves the file as if it had that extension: what
+    ``core.open_resolution`` asks once the content has shown what a file really
+    is, so a misnamed ``.json`` kind still goes through the ``.json`` rules --
+    and any other shared extension's predicates read it as that extension
+    (:class:`ContentTarget`), not by its name.
     """
     p = Path(path)
     # Compound suffixes matter: ".zarr.zip" is a sealed store, NOT the ".zip"
     # RoiSet it would otherwise resolve to. Longest match wins.
     suffixes = [s.lower() for s in p.suffixes]
     tails = ["".join(suffixes[-n:]) for n in range(len(suffixes), 0, -1)]
+    if extension is not None:
+        tails = [extension.lower()]
     candidates: list[FormatSpec] = []
     for ext in tails:
         candidates = sorted(
@@ -445,8 +500,10 @@ def resolve_open(path, *, deep: bool = False) -> FormatSpec | None:
     # by every predicate (they accept the probe as well as a path): a
     # multi-gigabyte localization array was decoded twice just to be told
     # apart from a sidecar and a filter preset.
-    target: object = p                      # a Path, or the probe of a .json
-    if p.suffix.lower() == ".json":
+    # A Path; the probe of a .json; or, resolved by content, the file as that
+    # extension -- its name's reader has nothing to say then.
+    target: object = p if extension is None else ContentTarget(p, tails[0])
+    if tails[0] == ".json" or (extension is None and p.suffix.lower() == ".json"):
         from .json_probe import deep_probe_json, probe_json
 
         try:

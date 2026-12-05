@@ -1511,6 +1511,13 @@ def _open_root(source: Path):
     sealed package has to work through either.
     """
     zarr, _Blosc = _zarr_modules()
+    if source.is_file() and not is_zipped_store(source):
+        # A sealed store that lost its compound name is still one when the
+        # archive holds a Zarr root (``core.open_resolution`` opens by content).
+        from .format_sniff import zip_kind
+
+        if zip_kind(source) == "zarr_zip":
+            return zarr.open(store=zarr.ZipStore(str(source), mode="r"), mode="r")
     if source.is_file() and is_zipped_store(source):
         # Read-only: a sealed package cannot take a processing-only update.
         return zarr.open(store=zarr.ZipStore(str(source), mode="r"), mode="r")

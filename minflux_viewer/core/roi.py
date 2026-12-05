@@ -299,12 +299,41 @@ class RoiStore(QObject):
             payload["context"] = portable_scope(record.context, registry)
         return payload
 
-    def load(self, path: str | Path) -> list[RoiRecord]:
+    def load(self, path: str | Path, *, content: str | None = None) -> list[RoiRecord]:
+        """Add the ROIs of a native ``.json`` set or an ImageJ ``.roi`` / ``.zip``.
+
+        *content*: the content kind the caller already opened the file by (a
+        rescue after the name's reader failed, see ``core.open_resolution``);
+        it decides the reader, so a ROI set named ``.zip`` that is JSON text
+        is not given to the ImageJ reader a second time.
+        """
         path = Path(path)
-        if path.suffix.lower() == ".json":
-            payload = json.loads(path.read_text(encoding="utf-8"))
+        kind = path.suffix.lower()
+        from .open_resolution import contradicting_kind
+
+        if content is None:
+            content = contradicting_kind(path)
+        if content is not None or kind not in (".json", ".roi", ".zip"):
+            # Opened by its content (``core.open_resolution``): the name does
+            # not say which of the three it is -- or says the wrong one, a
+            # RoiSet zip named ``.json`` -- and roifile decides by name.
+            if content is None:
+                from .format_sniff import sniff_format
+
+                content = sniff_format(path)
+            kind = {"json": ".json", "roi": ".roi", "roi_zip": ".zip"}.get(content or "", kind)
+        if kind == ".json":
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
             records = [roi_record_from_dict(item)
                        for item in payload.get("rois", [])]
+        elif kind == ".zip" and path.suffix.lower() != ".zip":
+            import zipfile
+
+            from roifile import ImagejRoi
+            with zipfile.ZipFile(path) as archive:
+                members = [ImagejRoi.frombytes(archive.read(name))
+                           for name in archive.namelist() if not name.endswith("/")]
+            records = [record_from_imagej(roi) for roi in members]
         else:
             from roifile import roiread
             loaded = roiread(str(path))

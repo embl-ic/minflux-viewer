@@ -118,8 +118,10 @@ def parse_msr_to_tree(msr_file: str, tmp_dir: str, log=print):
 def pick_one_msr(input_path: str | None) -> str | None:
     """
     Return a single .msr path from `input_path`.
-      - If input_path is an .msr file, return it.
-      - If it's a directory, return the first *.msr inside (sorted).
+      - If input_path is an .msr (or .obf) file, return it.
+      - If it's a directory, return the first .msr/.obf inside, in a stable,
+        case-insensitive order, system files (macOS ``._*``) skipped
+        (``core.folder_policy.MSR_READER_PICK``).
       - If None/empty/invalid, return None.
     """
     if not input_path:
@@ -129,12 +131,13 @@ def pick_one_msr(input_path: str | None) -> str | None:
     except (TypeError, ValueError):
         return None
 
-    if p.is_file() and p.suffix.lower() == ".msr":
+    if p.is_file() and p.suffix.lower() in (".msr", ".obf"):
         return str(p)
 
     if p.is_dir():
-        # Pick the first *.msr (case-insensitive) in a stable order
-        candidates = sorted(list(p.glob("*.msr")) + list(p.glob("*.MSR")))
+        from ..core.folder_policy import MSR_READER_PICK, scan_folder
+
+        candidates = scan_folder(p, MSR_READER_PICK).files
         if candidates:
             return str(candidates[0])
 

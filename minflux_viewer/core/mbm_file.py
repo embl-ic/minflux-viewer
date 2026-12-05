@@ -85,7 +85,9 @@ def _mat_struct_names(path: Path) -> list[str]:
         if "mbm" not in variables:
             return []
         value = loadmat(str(path), variable_names=["mbm"]).get("mbm")
-    except MatReadError as exc:
+    except (MatReadError, IndexError) as exc:
+        # SciPy indexes past the end of a file shorter than a MAT header (a
+        # small text file named .mat): that is "not a MAT file" too.
         raise ValueError("Invalid MAT bead-table header") from exc
     dtype = getattr(value, "dtype", None)
     return list(getattr(dtype, "names", None) or ())
@@ -103,19 +105,26 @@ def _json_prefix_names(path) -> list[str]:
     return list(probe.keys) if probe.top == "array" else []
 
 
-def _csv_header_names(path: Path) -> list[str]:
+def _csv_header(path: Path) -> tuple[list[str], str]:
+    """The header names and the delimiter of a delimited bead table."""
     import csv as _csv
 
-    with open(path, newline="", encoding="utf-8-sig") as handle:
+    from .format_sniff import file_text_encoding
+
+    with open(path, newline="", encoding=file_text_encoding(path)) as handle:
         sample = handle.read(4096)
     if not sample.strip():
-        return []
+        return [], ","
     try:
         delimiter = _csv.Sniffer().sniff(sample, delimiters=",\t;").delimiter
     except _csv.Error:
-        delimiter = ","
+        delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
     line = sample.splitlines()[0]
-    return [cell.strip() for cell in next(_csv.reader([line], delimiter=delimiter))]
+    return [cell.strip() for cell in next(_csv.reader([line], delimiter=delimiter))], delimiter
+
+
+def _csv_header_names(path: Path) -> list[str]:
+    return _csv_header(path)[0]
 
 
 _FIELD_READERS = {
@@ -125,6 +134,34 @@ _FIELD_READERS = {
     ".csv": _csv_header_names,
     ".tsv": _csv_header_names,
 }
+#: The reader suffix for a content kind, for a file whose name does not say
+#: (opened by its content, see ``core.open_resolution``).
+_KIND_SUFFIX = {"npy": ".npy", "mat": ".mat", "hdf5": ".mat", "json": ".json",
+                "delimited": ".csv"}
+
+
+def _reader_suffix(target: Path, content: str | None = None) -> str:
+    """The suffix that picks *target*'s reader: its own when it has a readable
+    one that its content does not contradict, else the one its content calls
+    for (a NumPy bead table named ``.mat`` is read as NumPy, as the router
+    opens it). *content*: the content kind the caller already opened the file
+    by (a rescue after the name's reader failed); it decides, so a JSON bead
+    table named ``.mat`` is not given to the MAT reader a second time."""
+    suffix = target.suffix.lower()
+    if content is not None:
+        return _KIND_SUFFIX.get(content, suffix)
+    if not target.is_file():
+        return suffix
+    from .open_resolution import contradicting_kind
+
+    content = contradicting_kind(target)
+    if content is None and suffix in _FIELD_READERS:
+        return suffix
+    if content is None:
+        from .format_sniff import sniff_format
+
+        content = sniff_format(target)
+    return _KIND_SUFFIX.get(content or "", suffix)
 
 
 def is_mbm_points_file(path) -> bool:
@@ -132,22 +169,42 @@ def is_mbm_points_file(path) -> bool:
 
     Every check reads only a header / prefix, because the router probes this
     predicate for every ``.mat``, ``.npy``, ``.json`` and ``.csv`` it opens.
-    A ``.json`` may be given as its :class:`~minflux_viewer.core.json_probe.JsonProbe`.
-    An unreadable file is simply "not one".
+    A ``.json`` may be given as its :class:`~minflux_viewer.core.json_probe.JsonProbe`,
+    and a file resolved by its content as a
+    :class:`~minflux_viewer.core.formats.ContentTarget` (read as that
+    extension -- a CSV bead table named ``.mat``). An unreadable file is
+    simply "not one".
     """
+    from .formats import ContentTarget
     from .json_probe import JsonProbe
 
     if isinstance(path, JsonProbe):
         return is_mbm_points_fields(_json_prefix_names(path))
+    if isinstance(path, ContentTarget):
+        return is_mbm_points_fields(_field_names(Path(path.path), path.extension))
     target = Path(path)
-    reader = _FIELD_READERS.get(target.suffix.lower())
+    own = target.suffix.lower()
+    names = _field_names(target, own)
+    if names:
+        return is_mbm_points_fields(names)
+    # Nothing read by the name's own reader: the content may say otherwise (a
+    # NumPy table named .mat, or no readable suffix). Asked only now, so an
+    # ordinary file costs no second read (the prefix budget of the router).
+    by_content = _reader_suffix(target)
+    if by_content == own:
+        return False
+    return is_mbm_points_fields(_field_names(target, by_content))
+
+
+def _field_names(target: Path, suffix: str) -> list[str]:
+    """Field names by the reader for *suffix*; ``[]`` when it has none or fails."""
+    reader = _FIELD_READERS.get(suffix)
     if reader is None:
-        return False
+        return []
     try:
-        names = reader(target)
+        return list(reader(target))
     except (OSError, TypeError, ValueError, EOFError, NotImplementedError):
-        return False
-    return is_mbm_points_fields(names)
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -181,14 +238,16 @@ def _points_from_columns(columns: dict) -> np.ndarray:
     return points
 
 
-def read_mbm_points(path) -> np.ndarray:
+def read_mbm_points(path, *, content: str | None = None) -> np.ndarray:
     """Read a standalone MBM companion into the model ``points`` array.
 
     Raises ``ValueError`` when *path* is not a bead table, so a caller never has
     to guess whether an empty result means "no beads" or "wrong file".
+    *content*: the content kind the file is being opened by, when that is not
+    what its name says (``core.open_resolution``).
     """
     target = Path(path)
-    suffix = target.suffix.lower()
+    suffix = _reader_suffix(target, content)
 
     if suffix == ".npy":
         array = np.load(str(target), allow_pickle=False)
@@ -211,15 +270,19 @@ def read_mbm_points(path) -> np.ndarray:
             columns[name] = (field if field.ndim == 2 and field.shape[1] == 3
                              else field.ravel())
     elif suffix == ".json":
-        records = json.loads(target.read_text(encoding="utf-8"))
+        records = json.loads(target.read_text(encoding="utf-8-sig"))
         if not isinstance(records, list) or not records:
             raise ValueError(f"'{target.name}' is not a JSON array of bead records.")
         columns = {key: np.array([record.get(key) for record in records])
                    for key in records[0]}
     elif suffix in {".csv", ".tsv"}:
-        names = _csv_header_names(target)
-        delimiter = "\t" if suffix == ".tsv" else ","
-        values = np.loadtxt(str(target), delimiter=delimiter, skiprows=1, ndmin=2)
+        from .format_sniff import file_text_encoding
+
+        # The delimiter the header was read with: a table opened by its
+        # content has no suffix to say it.
+        names, delimiter = _csv_header(target)
+        values = np.loadtxt(str(target), delimiter=delimiter, skiprows=1, ndmin=2,
+                            encoding=file_text_encoding(target))
         columns = {name: values[:, index] for index, name in enumerate(names)}
     else:
         raise ValueError(f"'{target.name}' is not a readable MBM companion format.")

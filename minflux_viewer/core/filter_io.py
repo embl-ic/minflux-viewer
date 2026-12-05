@@ -38,6 +38,12 @@ def inclusive_flag(row: Mapping[str, Any], key: str) -> bool:
     raise ValueError(f"{key} must be true or false, not {value!r}")
 
 
+#: A row's bounds. Each is taken as ``float`` by the Filter dialog and by
+#: :func:`filter_specs_from_rows`, so a value ``float`` refuses is named when
+#: the preset is read -- not found later, part-way through appending its rows.
+BOUND_KEYS = ("min", "max")
+
+
 def _row_problems(rows: list[dict[str, Any]]) -> list[str]:
     problems: list[str] = []
     for number, row in enumerate(rows, start=1):
@@ -46,6 +52,13 @@ def _row_problems(rows: list[dict[str, Any]]) -> list[str]:
                 inclusive_flag(row, key)
             except ValueError as exc:
                 problems.append(f"row {number}: {exc}")
+        for key in BOUND_KEYS:
+            if key not in row:
+                continue
+            try:
+                float(row[key])
+            except (TypeError, ValueError):
+                problems.append(f"row {number}: {key} must be a number, not {row[key]!r}")
     return problems
 
 

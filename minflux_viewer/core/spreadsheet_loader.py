@@ -269,8 +269,41 @@ def _headers_and_data(rows: list[list], to_str) -> tuple[list[str], list[list]]:
     return headers, data
 
 
+#: A content kind (``core.format_sniff``) -> the table reader for it.
+_CONTENT_TABLE_KIND = {"delimited": "delimited", "xlsx": "excel"}
+
+
+def _table_kind(path: Path, content: str | None = None) -> str | None:
+    """``"delimited"``, ``"excel"`` or ``None``: by extension, else by content
+    (a table opened by what it is, see ``core.open_resolution``) -- also when
+    the content's signature contradicts the extension, a workbook named
+    ``.csv``, which the router has already opened as a workbook.
+
+    *content*: the content kind the caller already opened the file by (a
+    rescue after the name's reader failed, or no usable name). It decides, so
+    a CSV named ``.xlsx`` is not given to the workbook reader a second time.
+    """
+    if content is not None:
+        return _CONTENT_TABLE_KIND.get(content)
+    from .open_resolution import contradicting_kind
+
+    override = contradicting_kind(path)
+    ext = path.suffix.lower()
+    if override is None and ext in {".csv", ".tsv", ".txt"}:
+        return "delimited"
+    if override is None and ext in {".xlsx", ".xlsm"}:
+        return "excel"
+    if override is None:
+        from .format_sniff import sniff_format
+
+        override = sniff_format(path)
+    return _CONTENT_TABLE_KIND.get(override or "")
+
+
 def _delimited_dialect(path: Path):
-    with open(path, newline="", encoding="utf-8-sig") as fh:
+    from .format_sniff import file_text_encoding
+
+    with open(path, newline="", encoding=file_text_encoding(path)) as fh:
         sample = fh.read(8192)
     if not sample.strip():
         raise ValueError(f"'{path.name}' is empty.")
@@ -312,8 +345,10 @@ def _columns_from_rows(
 
 def _read_delimited(path: Path) -> tuple[list[str], list[SpreadsheetColumn], str, int]:
     """Read a delimited file without retaining every cell as a Python string."""
+    from .format_sniff import file_text_encoding
+
     delimiter, _sample = _delimited_dialect(path)
-    with open(path, newline="", encoding="utf-8-sig") as fh:
+    with open(path, newline="", encoding=file_text_encoding(path)) as fh:
         reader = csv.reader(fh, delimiter=delimiter)
         first = next((row for row in reader if any(str(c).strip() for c in row)), None)
         if first is None:
@@ -452,7 +487,14 @@ def _read_excel(path: Path) -> tuple[list[str], list[list]]:
         from openpyxl import load_workbook
     except ImportError as exc:  # pragma: no cover - dependency present in env
         raise ImportError("openpyxl is required to open Excel spreadsheets.") from exc
-    wb = load_workbook(path, read_only=True, data_only=True)
+    if path.suffix.lower() in {".xlsx", ".xlsm", ".xltx", ".xltm"}:
+        wb = load_workbook(path, read_only=True, data_only=True)
+    else:
+        # A workbook opened by its content: openpyxl refuses any other file
+        # name, but reads the same bytes from a stream.
+        import io
+
+        wb = load_workbook(io.BytesIO(path.read_bytes()), read_only=True, data_only=True)
     ws = wb[wb.sheetnames[0]]
     values = [list(r) for r in ws.iter_rows(values_only=True)]
     wb.close()
@@ -470,21 +512,23 @@ def _read_excel(path: Path) -> tuple[list[str], list[list]]:
     return headers, cols
 
 
-def read_table(path: str | Path) -> SpreadsheetTable:
+def read_table(path: str | Path, *, content: str | None = None) -> SpreadsheetTable:
     """Read a spreadsheet into a :class:`SpreadsheetTable`.
 
     Supports ``.csv`` / ``.tsv`` / ``.txt`` (auto-detected delimiter) and
     ``.xlsx`` / ``.xlsm`` (first sheet). Raises ``ValueError`` for unsupported
-    extensions or empty/headerless files.
+    extensions or empty/headerless files. *content*: the content kind the file
+    is being opened by, when that is not what its name says (``_table_kind``).
     """
     path = Path(path)
     ext = path.suffix.lower()
-    if ext in {".csv", ".tsv", ".txt"}:
+    kind = _table_kind(path, content)
+    if kind == "delimited":
         headers, columns, delimiter, n_rows = _read_delimited(path)
-        fmt = ext.lstrip(".")
-    elif ext in {".xlsx", ".xlsm"}:
+        fmt = ext.lstrip(".") if ext in {".csv", ".tsv", ".txt"} else "csv"
+    elif kind == "excel":
         headers, cells = _read_excel(path)
-        delimiter, fmt = None, ext.lstrip(".")
+        delimiter, fmt = None, ext.lstrip(".") if ext in {".xlsx", ".xlsm"} else "xlsx"
         columns = [_column_from_cells(h, cells[i], excel_numeric=True) for i, h in enumerate(headers)]
         n_rows = max((c.values.size for c in columns), default=0)
     else:
@@ -507,19 +551,27 @@ def read_table_preview(
     *,
     max_rows: int = 100,
     full_read_limit: int = 16 * 1024 * 1024,
+    content: str | None = None,
 ) -> SpreadsheetTable:
     """Read only representative rows for a fast column-mapping dialog.
 
     Small files and Excel workbooks keep the ordinary full read.  Large
     delimited files are sampled at the beginning, across byte offsets and at
     the end; the displayed row count is therefore an estimate until Import is
-    confirmed and the complete table is parsed.
+    confirmed and the complete table is parsed. *content*: as for
+    :func:`read_table`.
     """
+    from .format_sniff import file_text_encoding
+
     source = Path(path)
-    if source.suffix.lower() not in {".csv", ".tsv", ".txt"}:
-        return read_table(source)
+    if _table_kind(source, content) != "delimited":
+        return read_table(source, content=content)
     if source.stat().st_size <= int(full_read_limit):
-        return read_table(source)
+        return read_table(source, content=content)
+    if file_text_encoding(source) == "utf-16":
+        # The sampler below splits raw bytes on line ends, which UTF-16 does
+        # not use; such a table is read whole.
+        return read_table(source, content=content)
     headers, columns, delimiter, n_rows, indices = _read_delimited_preview(
         source, max_rows=max_rows
     )
@@ -530,7 +582,8 @@ def read_table_preview(
         columns=columns,
         n_rows=n_rows,
         delimiter=delimiter,
-        source_format=source.suffix.lower().lstrip("."),
+        source_format=(source.suffix.lower().lstrip(".")
+                       if source.suffix.lower() in {".csv", ".tsv", ".txt"} else "csv"),
         detected_tool=_detect_tool(keys, headers),
         sample_row_indices=indices,
         n_rows_is_estimate=True,

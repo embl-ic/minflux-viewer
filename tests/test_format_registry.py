@@ -51,10 +51,27 @@ def test_router_folder_and_script_tables_match_the_registry():
 
 
 def test_a_script_opens_when_named_but_a_folder_drop_skips_it():
-    """A folder drop means "open the data in it"; scripts beside it stay shut."""
+    """A folder drop means "open the data in it"; scripts and images beside it
+    stay shut (an image folder would otherwise open one window per file)."""
     assert ".py" in F.supported_extensions()
     assert ".py" not in F.folder_scan_extensions()
-    assert set(F.folder_scan_extensions()) == set(F.supported_extensions()) - {".py"}
+    images = {ext for spec in F.FORMATS if spec.action is OpenAction.IMAGE_VIEWER
+              for ext in spec.extensions}
+    assert {".tif", ".png", ".jpg", ".ims", ".h5"} <= images
+    assert set(F.folder_scan_extensions()) == (
+        set(F.supported_extensions()) - {".py"} - images)
+
+
+def test_obf_is_read_like_msr_but_written_as_msr():
+    assert F.resolve_open("acq.obf").key == "msr"
+    assert F.extension_for("msr") == ".msr"
+
+
+def test_an_extension_override_resolves_as_if_named_so(tmp_path):
+    """What content-based opening uses: a JSON kind keeps the .json rules."""
+    path = _write(tmp_path / "rois.txt", {"version": 1, "rois": []})
+    assert resolve_open(path).key == "spreadsheet"
+    assert resolve_open(path, extension=".json").action is OpenAction.ROI_MANAGER
 
 
 def test_action_extensions_are_only_the_unshared_ones():
@@ -81,11 +98,16 @@ def test_npz_reads_but_no_longer_writes():
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("name,action", [
     ("acq.msr", OpenAction.MSR_READER),
+    ("acq.obf", OpenAction.MSR_READER),
     ("data.mat", OpenAction.DATASET),
     ("data.npy", OpenAction.DATASET),
     ("store.zarr", OpenAction.DATASET),
     ("old.npz", OpenAction.DATASET),
     ("image.tif", OpenAction.IMAGE_VIEWER),
+    ("image.png", OpenAction.IMAGE_VIEWER),
+    ("photo.JPG", OpenAction.IMAGE_VIEWER),
+    ("volume.ims", OpenAction.IMAGE_VIEWER),
+    ("array.h5", OpenAction.IMAGE_VIEWER),
     ("table.csv", OpenAction.SPREADSHEET_DIALOG),
     ("book.xlsx", OpenAction.SPREADSHEET_DIALOG),
     ("set.roi", OpenAction.ROI_MANAGER),
@@ -286,31 +308,32 @@ def test_compound_extension_is_applied_without_doubling(stem, expected):
 def test_compound_extension_outranks_the_container_magic_number(tmp_path):
     """xlsx, a RoiSet and a sealed store are all zips.
 
-    The magic number therefore only says "this is a zip", and must not override
-    an explicit ``.zarr.zip``. Before this, sniffing reported
-    "extension '.zarr.zip' but the content is xlsx" and routed a sealed store
-    into the spreadsheet column-mapping dialog.
+    The zip signature only says "this is a zip", and must not override an
+    explicit ``.zarr.zip``. Sniffing once reported "extension '.zarr.zip' but
+    the content is xlsx" and routed a sealed store into the spreadsheet
+    column-mapping dialog. The member names now tell the zips apart, and a
+    sealed store's are those of a Zarr root.
     """
     import zipfile
 
-    from minflux_viewer.core.format_sniff import resolve_format
+    from minflux_viewer.core.open_resolution import Outcome, plan_open
 
     package = tmp_path / "sealed.zarr.zip"
     with zipfile.ZipFile(package, "w") as archive:
         archive.writestr(".zgroup", '{"zarr_format": 2}')
 
-    fmt, note = resolve_format(package)
-    assert fmt == "zarr"
-    assert note == "", f"a declared compound extension needs no override: {note}"
+    decision = plan_open(package)
+    assert decision.spec.key == "zarr_zip"
+    assert decision.outcome is Outcome.OPEN, decision.reason
 
 
 def test_a_real_xlsx_is_still_a_spreadsheet(tmp_path):
     """The compound rule must not swallow ordinary single-suffix files."""
-    from minflux_viewer.core.format_sniff import resolve_format
+    from minflux_viewer.core.open_resolution import plan_open
 
     book = tmp_path / "table.xlsx"
     book.write_bytes(b"")
-    assert resolve_format(book)[0] == "spreadsheet"
+    assert plan_open(book).spec.key == "spreadsheet"
 
 
 # --------------------------------------------------------------------------- #

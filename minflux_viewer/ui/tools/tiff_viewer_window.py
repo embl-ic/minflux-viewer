@@ -40,11 +40,15 @@ from minflux_viewer.ui.rendering.render_window import DepthRangeSlider
 from minflux_viewer.ui.tools.metadata_viewer import MetadataDocumentView
 
 if TYPE_CHECKING:
+    from minflux_viewer.core.hdf5_image_source import Hdf5ImageSource
     from minflux_viewer.core.obf_image_source import ObfImageSource
+    from minflux_viewer.core.raster_image_source import RasterImageSource
     from minflux_viewer.core.tiff_source import TiffImageSource
+    from minflux_viewer.core.vector_image_source import VectorImageSource
 
     # Any source with metadata / axis_size / read_plane / close (+ series helpers).
-    ImageSource = TiffImageSource | ObfImageSource
+    ImageSource = (TiffImageSource | ObfImageSource | RasterImageSource | Hdf5ImageSource
+                   | VectorImageSource)
 
 _IMAGEJ_AUTO_THRESHOLD = 5000
 _IMAGEJ_AUTO_RESET_THRESHOLD = 10
@@ -104,7 +108,11 @@ def _z_sum_dtype(dtype) -> np.dtype:
 
 
 def _sum_z_planes(source, *, t: int, c: int, z_start: int, z_stop: int) -> np.ndarray:
-    """Read and sum an inclusive, zero-based Z range without integer overflow."""
+    """Read and sum an inclusive, zero-based Z range without integer overflow.
+
+    A colour (RGB/RGBA) plane is averaged instead: 8-bit colour is displayed
+    as stored (0-255), so a sum would leave that range and turn white.
+    """
     if z_stop < z_start:
         raise ValueError("Z range end must be greater than or equal to its start")
     first = np.asarray(source.read_plane(t=t, c=c, z=z_start))
@@ -118,6 +126,9 @@ def _sum_z_planes(source, *, t: int, c: int, z_start: int, z_stop: int) -> np.nd
                 f"Z plane {z_index + 1} has shape {plane.shape}, expected {first.shape}"
             )
         np.add(accumulator, plane, out=accumulator, casting="unsafe")
+    if first.ndim == 3 and first.shape[-1] in (3, 4):
+        count = z_stop - z_start + 1
+        return (accumulator / count).astype(first.dtype)
     return accumulator
 
 
@@ -159,13 +170,34 @@ class TiffViewerWindow(QWidget):
         self.resize(880, 920)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
-        self._build_ui()
-        self._install_shortcuts()
-        self._refresh_controls()
-        self._load_current_plane(fit_view=True)
-        self._init_roi_overlay()
+        built = False
+        try:
+            self._build_ui()
+            self._install_shortcuts()
+            self._refresh_controls()
+            self._load_current_plane(fit_view=True)
+            self._init_roi_overlay()
+            built = True
+        finally:
+            if not built:
+                # A window that fails to open (an unreadable first plane) is
+                # never shown or closed, so closeEvent would not release it:
+                # its image view stayed registered with pyqtgraph and was
+                # collected at some later point, which crashed the process.
+                # Release it now, as a close does -- the source included --
+                # and delete the widget; the error then propagates.
+                self._release_resources()
+                self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+                self.deleteLater()
 
     def closeEvent(self, event) -> None:
+        self._release_resources()
+        super().closeEvent(event)
+
+    def _release_resources(self) -> None:
+        """Everything a closing window lets go of: its child windows, its
+        background reads and saves, its claim on the source (closed once the
+        last read finishes) and its pyqtgraph views."""
         from minflux_viewer.ui.common.background_tasks import retire_background_tasks
         from minflux_viewer.ui.common.qt_lifecycle import close_image_views
         from minflux_viewer.ui.dialogs.lut_dialog import release_shared_lut_owner
@@ -191,8 +223,8 @@ class TiffViewerWindow(QWidget):
             self._plane_task = None
         self._pending_plane_request = None
         self._source_lease.request_close()
-        close_image_views(self._image_view)
-        super().closeEvent(event)
+        # Absent when the window failed before its view was built.
+        close_image_views(getattr(self, "_image_view", None))
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -271,7 +303,8 @@ class TiffViewerWindow(QWidget):
         control.addWidget(self._c_spin)
 
         # Z as an inclusive range; the selected planes are displayed as a sum
-        # projection. Keep the slider and its readout in one widget so hiding
+        # projection, and a stack opens on its whole range (every plane in one
+        # XY view). Keep the slider and its readout in one widget so hiding
         # Z for a 2-D series also removes its stretch space from the row.
         self._z_controls = QWidget()
         z_control = QHBoxLayout(self._z_controls)
@@ -281,7 +314,8 @@ class TiffViewerWindow(QWidget):
         self._z_slider = DepthRangeSlider()
         self._z_slider.set_scroll_options(1.0, False)
         self._z_slider.setToolTip(
-            "Drag either edge to select an inclusive Z range; all selected slices are summed"
+            "Drag either edge to select an inclusive Z range; the selected slices are "
+            "summed (colour images: averaged). A stack opens on its whole Z range."
         )
         self._z_slider.rangeChanged.connect(self._on_z_slider_changed)
         self._z_value = QLabel("1-1 / 1")
@@ -337,14 +371,16 @@ class TiffViewerWindow(QWidget):
             spin.setVisible(visible)
             lbl.setVisible(visible)
             any_visible = any_visible or visible
-        # Inclusive Z range, reset to the first plane when the series changes.
+        # Inclusive Z range. A stack opens -- and a series change resets -- on
+        # its WHOLE range, so the first view shows every plane together, the
+        # way a render view shows all localizations; narrow it to look inside.
         z_size = max(self._source.axis_size("Z"), 1)
         self._z_slider.blockSignals(True)
         self._z_slider.set_limits(1, max(z_size, 2), reset_range=True)
-        self._z_slider.set_range(1, 1)
+        self._z_slider.set_range(1, z_size)
         self._z_slider.blockSignals(False)
-        self._z_range_values = (1, 1)
-        self._z_value.setText(f"1-1 / {z_size}")
+        self._z_range_values = (1, z_size)
+        self._z_value.setText(f"1-{z_size} / {z_size}")
         z_visible = "Z" in axes and z_size > 1
         self._z_label.setVisible(z_visible)
         self._z_slider.setVisible(z_visible)
@@ -483,7 +519,11 @@ class TiffViewerWindow(QWidget):
         except Exception:
             shape = tuple(self._source.metadata.shape)
             values = int(np.prod(shape[-2:])) * z_count if len(shape) >= 2 else z_count
-        if self._initial_plane_loaded and values >= _BACKGROUND_PLANE_VALUES:
+        # The first read of a single plane stays on this thread so the window
+        # opens with an image; a large read -- the whole-Z projection a stack
+        # now opens with included -- goes to the background either way.
+        if values >= _BACKGROUND_PLANE_VALUES and (self._initial_plane_loaded or z_count > 1):
+            self._initial_plane_loaded = True
             self._start_plane_load(request)
             return
         self._initial_plane_loaded = True
@@ -589,14 +629,24 @@ class TiffViewerWindow(QWidget):
         sx = self._source.metadata.pixel_size_x_nm
         sy = self._source.metadata.pixel_size_y_nm
         plane = np.asarray(self._plane)
-        auto_levels = self._manual_levels is None and not self._is_color_plane(plane)
+        color = self._is_color_plane(plane)
+        auto_levels = self._manual_levels is None and not color
         self._image_view.setImage(
             plane,
             autoRange=False,
             autoLevels=auto_levels,
+            # A colour plane needs its own range: the view's default levels
+            # (0, 1) turned every non-black 8-bit pixel white.
+            levels=self._color_levels(plane) if color else None,
             pos=[0.0, 0.0],
             scale=[sx, sy],
         )
+        channel_levels = self._channel_levels(plane) if color else None
+        if channel_levels is not None:
+            # The view applies one level pair to every channel, alpha
+            # included; the image item takes one pair per channel. The view's
+            # histogram is hidden, so nothing resets it to one pair.
+            self._image_view.getImageItem().setLevels(channel_levels)
         if self._manual_levels is not None and not self._is_color_plane(plane):
             self._image_view.setLevels(*self._manual_levels)
         self._apply_colormap()
@@ -633,6 +683,39 @@ class TiffViewerWindow(QWidget):
     @staticmethod
     def _is_color_plane(plane: np.ndarray | None) -> bool:
         return plane is not None and plane.ndim == 3 and plane.shape[-1] in (3, 4)
+
+    @staticmethod
+    def _color_levels(plane: np.ndarray) -> tuple[float, float]:
+        """The display range of a colour plane.
+
+        8-bit colour is shown as stored (0-255). Deeper or float colour is
+        stretched over its data range, one range for R, G and B together so
+        the colour balance is kept.
+        """
+        if plane.dtype == np.uint8:
+            return 0.0, 255.0
+        colour = np.asarray(plane[..., :3])
+        if colour.dtype.kind == "f":
+            colour = colour[np.isfinite(colour)]
+        if colour.size == 0:
+            return 0.0, 1.0
+        low, high = float(colour.min()), float(colour.max())
+        return low, (high if high > low else low + 1.0)
+
+    @classmethod
+    def _channel_levels(cls, plane: np.ndarray) -> np.ndarray | None:
+        """Per-channel levels for a deep or float RGBA plane, else ``None``.
+
+        R, G and B share the stretched range of :meth:`_color_levels`; alpha
+        keeps its own meaning -- 0 to the integer maximum, or 0 to 1 for
+        float -- so a half-transparent pixel stays half transparent.
+        """
+        if (plane.ndim != 3 or plane.shape[-1] != 4 or plane.dtype == np.uint8
+                or plane.dtype.kind not in "uif"):
+            return None
+        low, high = cls._color_levels(plane)
+        opaque = 1.0 if plane.dtype.kind == "f" else float(np.iinfo(plane.dtype).max)
+        return np.array([[low, high]] * 3 + [[0.0, opaque]], dtype=float)
 
     def _show_context_menu(self, pos) -> None:
         menu = QMenu(self)

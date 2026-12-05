@@ -14,7 +14,7 @@ class PathDropLineEdit(QLineEdit):
     """Path field that accepts a dropped file or folder.
 
     ``accept`` decides which dropped paths are taken: ``"dir"`` for a folder
-    only, ``"msr_or_dir"`` for an ``.msr`` file or a folder.  The first
+    only, ``"msr_or_dir"`` for an ``.msr`` (or ``.obf``) file or a folder.  The first
     acceptable path of the drop wins, and :attr:`pathDropped` carries it so the
     owner can react (switch input mode, start a parse, persist settings).
     """
@@ -34,7 +34,7 @@ class PathDropLineEdit(QLineEdit):
             return True
         if self._accept == "dir":
             return False
-        return candidate.suffix.lower() == ".msr" and candidate.is_file()
+        return candidate.suffix.lower() in (".msr", ".obf") and candidate.is_file()
 
     def _first_acceptable(self, event) -> str:
         data = event.mimeData()

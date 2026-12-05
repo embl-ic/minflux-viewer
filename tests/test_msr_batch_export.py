@@ -336,6 +336,129 @@ def test_the_dialog_fields_are_drop_targets(_app):
         dlg.close()
 
 
+def test_macos_companions_and_obf_files_follow_the_batch_policy(_app, tmp_path):
+    """``._x.msr`` (macOS on exFAT/SMB) is not an acquisition; ``.obf`` is."""
+    (tmp_path / "run.msr").write_bytes(b"")
+    (tmp_path / "._run.msr").write_bytes(b"\x00\x05\x16\x07")
+    (tmp_path / "older.obf").write_bytes(b"")
+    dlg = MsrReaderDialog(state=None)
+    try:
+        found = dlg._find_msr_files(str(tmp_path), recursive=False)
+        assert [p.name for p in found] == ["older.obf", "run.msr"]
+    finally:
+        dlg.close()
+
+
+def test_a_folder_in_single_file_mode_parses_its_only_file(_app, tmp_path, monkeypatch):
+    (tmp_path / "only.MSR").write_bytes(b"")
+    (tmp_path / "._only.MSR").write_bytes(b"")
+    dlg = MsrReaderDialog(state=None)
+    try:
+        assert dlg._pick_msr_in_folder(str(tmp_path)) == str(tmp_path / "only.MSR")
+    finally:
+        dlg.close()
+
+
+def test_a_folder_with_several_files_asks_which_one(_app, tmp_path, monkeypatch):
+    """Never the first one silently (case-insensitive, sorted, as before)."""
+    from PyQt6.QtWidgets import QFileDialog
+
+    for name in ("b.msr", "a.MSR"):
+        (tmp_path / name).write_bytes(b"")
+    asked = []
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(
+        lambda parent, caption, start, flt: asked.append(caption) or ("", "")))
+    dlg = MsrReaderDialog(state=None)
+    try:
+        assert dlg._pick_msr_in_folder(str(tmp_path)) is None
+        assert asked and "holds 2 .msr files" in asked[0]
+    finally:
+        dlg.close()
+
+
+def _capped(monkeypatch, name):
+    """The folder policy *name* with a one-entry limit: the real cap branch
+    without creating 100 001 files."""
+    from dataclasses import replace
+
+    from minflux_viewer.core import folder_policy
+
+    monkeypatch.setattr(folder_policy, name,
+                        replace(getattr(folder_policy, name), max_entries=1))
+
+
+def test_a_search_stopped_at_its_limit_says_so_and_a_batch_asks(_app, tmp_path, monkeypatch,
+                                                                caplog):
+    """A partial list must not pass for the folder: the export would look
+    complete while files were never searched."""
+    import logging
+
+    from PyQt6.QtWidgets import QMessageBox
+
+    from minflux_viewer.core.open_resolution import LOGGER_NAME
+
+    for name in ("a.msr", "b.msr"):
+        (tmp_path / name).write_bytes(b"")
+    _capped(monkeypatch, "MSR_READER_BATCH")
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(
+        lambda parent, title, text, buttons, default: asked.append((title, default))
+        or QMessageBox.StandardButton.No))
+    dlg = MsrReaderDialog(state=None)
+    logged = []
+    monkeypatch.setattr(dlg, "log", logged.append)
+    try:
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            assert len(dlg._find_msr_files(str(tmp_path), recursive=True)) == 1
+        assert any("incomplete" in line for line in logged)
+        console = [r.getMessage() for r in caplog.records if r.name == LOGGER_NAME]
+        assert any("SKIPPED" in line and "limit" in line for line in console)
+
+        dlg.recursive_check.setChecked(True)
+        dlg._run_batch_export(str(tmp_path), str(tmp_path.parent / "out"), ["npy"],
+                              str(tmp_path.parent / "tmp"))
+        assert asked == [("Incomplete search", QMessageBox.StandardButton.No)]
+        assert any("cancelled" in line for line in logged)
+        assert not (tmp_path.parent / "out").exists()
+    finally:
+        dlg.close()
+
+
+def test_a_single_file_pick_asks_when_its_search_stopped(_app, tmp_path, monkeypatch):
+    """One file found is not "the only file" when the search did not finish."""
+    from PyQt6.QtWidgets import QFileDialog
+
+    for name in ("a.msr", "b.msr"):
+        (tmp_path / name).write_bytes(b"")
+    _capped(monkeypatch, "MSR_READER_PICK")
+    asked = []
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(
+        lambda parent, caption, start, flt: asked.append(caption) or ("", "")))
+    dlg = MsrReaderDialog(state=None)
+    try:
+        assert dlg._pick_msr_in_folder(str(tmp_path)) is None
+        assert asked and "too many entries" in asked[0]
+    finally:
+        dlg.close()
+
+
+def test_a_recursive_batch_refuses_an_output_inside_its_input(_app, tree, monkeypatch):
+    """The next run would read this run's exports as input."""
+    from PyQt6.QtWidgets import QMessageBox
+
+    root, _made = tree
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning",
+                        staticmethod(lambda parent, title, text, *a: warned.append(title)))
+    dlg = MsrReaderDialog(state=None)
+    try:
+        assert not dlg._batch_output_outside_input(root, str(root / "exports"))
+        assert warned == ["Output inside the input folder"]
+        assert dlg._batch_output_outside_input(root, str(root.parent / "exports"))
+    finally:
+        dlg.close()
+
+
 def test_same_named_files_in_different_folders_would_collide_without_mirroring(
         _app, tree):
     """Recursive + no mirroring can map two inputs onto one folder — the run

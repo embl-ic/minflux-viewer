@@ -1413,7 +1413,16 @@ class FilterDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Load error", str(exc))
             return
+        self.append_filter_rows(rows, source=Path(path).name)
 
+    def append_filter_rows(self, rows, *, source: str = "") -> int:
+        """Append preset rows already read and checked by
+        ``core.filter_io.load_filter_json``; returns how many were added.
+
+        A file opened from the main window is read there once, and its rows
+        handed here, so a bad preset is reported by that open -- not read a
+        second time with its own error dialog.
+        """
         added = 0
         for r in rows:
             self._add_row(
@@ -1431,7 +1440,8 @@ class FilterDialog(QDialog):
                 itr      = r.get("iteration", None),
             )
             added += 1
-        self._info.setText(f"Appended {added} row(s) from {Path(path).name}")
+        self._info.setText(f"Appended {added} row(s)" + (f" from {source}" if source else ""))
+        return added
 
     # ------------------------------------------------------------------
     # Drag-and-drop  (JSON filter files)

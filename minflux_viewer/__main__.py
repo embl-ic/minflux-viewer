@@ -56,12 +56,36 @@ def _set_macos_application_name(name: str) -> None:
         cf.CFRelease(value)
 
 
+def _install_file_open_record() -> None:
+    """Show every file-opening decision in the Console window.
+
+    ``core.open_resolution`` writes one INFO record per file opened, rescued,
+    skipped or refused. Python's logging drops INFO without a handler, so one
+    is attached here -- to **stdout**, which the Console keeps without popping
+    up (any stderr write opens it, and a record per file must not).
+    """
+    import logging
+
+    from .core.open_resolution import LOGGER_NAME
+
+    logger = logging.getLogger(LOGGER_NAME)
+    if any(getattr(h, "_mfv_file_open", False) for h in logger.handlers):
+        return
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+    handler._mfv_file_open = True  # type: ignore[attr-defined]
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+
 def main() -> int:
     _set_macos_application_name("MINFLUX Data Viewer")
     # Install stdout/stderr redirection ASAP so even early prints get captured
     from minflux_viewer.ui.tools.console_window import install_redirection
 
     install_redirection()
+    _install_file_open_record()
 
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QIcon

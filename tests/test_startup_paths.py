@@ -42,9 +42,17 @@ def test_drops_option_like_arguments():
     assert startup_paths_from_argv(["--style", "fusion"]) == []
 
 
-def test_ignores_unsupported_types(tmp_path):
+def test_passes_on_an_existing_file_of_any_type(tmp_path):
+    """Named on the command line, it is identified by its content or reported
+    in the Log -- an argument no longer vanishes because of its extension."""
     (tmp_path / "notes.docx").write_bytes(b"")
-    assert startup_paths_from_argv([str(tmp_path / "notes.docx")]) == []
+    (tmp_path / "acquisition").write_bytes(b"OMAS_BF\n\xff\xff")
+    args = [str(tmp_path / "notes.docx"), str(tmp_path / "acquisition")]
+    assert startup_paths_from_argv(args) == args
+
+
+def test_ignores_a_missing_file_of_an_unsupported_type(tmp_path):
+    assert startup_paths_from_argv([str(tmp_path / "absent.docx")]) == []
 
 
 def test_keeps_a_missing_but_supported_path(tmp_path):

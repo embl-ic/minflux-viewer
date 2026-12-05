@@ -585,7 +585,8 @@ def build_spreadsheet_dataset(
         return load_csv(
             table.path, prefs=prefs, apply_sidecar=apply_sidecar
         )
-    complete = read_table(table.path) if table.preview_only else table
+    # Only a delimited table is ever sampled, whatever its file is named.
+    complete = read_table(table.path, content="delimited") if table.preview_only else table
     return build_dataset_from_mapping(
         complete,
         dict(spec.get("mapping") or {}),
@@ -601,16 +602,23 @@ def build_spreadsheet_dataset(
 _DELIMITED_SUFFIXES = frozenset({".csv", ".tsv", ".txt"})
 
 
-def minflux_direct_load_kind(path) -> str | None:
+def minflux_direct_load_kind(path, *, content: str | None = None) -> str | None:
     """``"raw"``/``"snapshot"`` when *path* is a MINFLUX table to load directly.
 
     Reads only the header row. A table this application wrote names its columns
     unambiguously, and putting it through the generic mapping actively loses
     information — the iteration axis and the validity mask have no role in a
     generic localization table — so it bypasses the confirmation dialog.
+    *content*: the content kind the file is being opened by, when that is not
+    what its name says (``spreadsheet_loader.read_table``).
     """
-    if Path(path).suffix.lower() not in _DELIMITED_SUFFIXES:
-        return None
+    if content is not None or Path(path).suffix.lower() not in _DELIMITED_SUFFIXES:
+        # Named otherwise, it may still be a delimited table opened by its
+        # content (``core.open_resolution``); a workbook never is.
+        from minflux_viewer.core.spreadsheet_loader import _table_kind
+
+        if _table_kind(Path(path), content) != "delimited":
+            return None
     try:
         headers = delimited_header_row(path)
     except Exception:                                    # noqa: BLE001

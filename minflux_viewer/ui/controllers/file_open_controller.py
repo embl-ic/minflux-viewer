@@ -8,11 +8,12 @@ from typing import TYPE_CHECKING
 from PyQt6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from minflux_viewer.core import formats as _formats
+from minflux_viewer.core.open_resolution import by_extension
+from minflux_viewer.core.open_resolution import report as _report_open
 from minflux_viewer.ui.common.background_tasks import BackgroundTask
 from minflux_viewer.ui.common.qt_lifecycle import gui_action
 from minflux_viewer.ui.controllers.window_support import (
     _FMT_LOADERS,
-    _FOLDER_SCAN_EXTS,
     _SCRIPT_EXTS,
     _SUPPORTED_EXTS,
     _ZarrIoTask,
@@ -92,11 +93,14 @@ def _open_msr_dialog(self: MainWindow, msr_path: str) -> None:
             return
         parsed, datasets, messages = result
         if datasets is None:
+            _report_open("OPENED", name, "in the MSR reader")
             open_msr(msr_path, self._state, parent=self, parsed=parsed, parse_log=messages)
             return
         self._state.log(f"Opening '{name}': MINFLUX Viewer .msr, "
                         "restoring its saved processing state.")
         self._on_viewer_msr_loaded(datasets, name, msr_path, messages=messages)
+
+    decision = _current_decision(self, msr_path)
 
     def failed(message: str) -> None:
         if self._is_shutting_down:
@@ -104,7 +108,10 @@ def _open_msr_dialog(self: MainWindow, msr_path: str) -> None:
         if restoring["ours"]:
             self._on_msr_open_failed(name, message)
         else:
-            open_msr(msr_path, self._state, parent=self, parse_error=message)
+            # Not readable as OBF: the content may be another known kind
+            # (rule 3); otherwise the reader shows the parse error.
+            _on_open_failed(self, decision, message, report=lambda text: open_msr(
+                msr_path, self._state, parent=self, parse_error=text))
 
     task = BackgroundTask(work, description=f"Reading {name}", category="load")
     task.signals.stage.connect(lambda text: self._state.status_progress(text))
@@ -145,6 +152,7 @@ def _on_viewer_msr_loaded(self: MainWindow, datasets, name: str, path: str,
     for message in messages or ():
         self._state.log(message)
     if not datasets:
+        _report_open("OPENED", name, "MINFLUX Viewer .msr, no MINFLUX datasets in it")
         self._state.log(f"'{name}' holds no MINFLUX datasets.", "WARN")
         return
     # An overlay saved to .msr keeps every channel in the one file, so the
@@ -153,13 +161,19 @@ def _on_viewer_msr_loaded(self: MainWindow, datasets, name: str, path: str,
     # file, not across sessions.
     group = f"msr:{Path(path).resolve()}"
     multi = len(datasets) > 1
-    for order, ds in enumerate(datasets):
-        if multi and ds.state.get("overlay_id"):
-            ds.state["overlay_id"] = group
-            ds.state["render_group_id"] = group
-            ds.state.setdefault("overlay_index", order)
-            ds.state.setdefault("overlay_order", order)
-        self._state.add_dataset(ds)
+    try:
+        for order, ds in enumerate(datasets):
+            if multi and ds.state.get("overlay_id"):
+                ds.state["overlay_id"] = group
+                ds.state["render_group_id"] = group
+                ds.state.setdefault("overlay_index", order)
+                ds.state.setdefault("overlay_order", order)
+            self._state.add_dataset(ds)
+    except Exception as exc:  # noqa: BLE001 - Qt callback boundary
+        # As for any other dataset whose add fails: its record and one error.
+        self._on_msr_open_failed(name, str(exc))
+        return
+    _report_open("OPENED", name, f"MINFLUX Viewer .msr, {len(datasets)} dataset(s)")
     # Open Recent is recorded by add_dataset from dataset.file.recent_path,
     # which load_viewer_msr sets to the source .msr -- there is deliberately
     # no second call here.
@@ -168,6 +182,10 @@ def _on_viewer_msr_loaded(self: MainWindow, datasets, name: str, path: str,
 
 
 def _on_msr_open_failed(self: MainWindow, name: str, message: str) -> None:
+    """A MINFLUX Viewer ``.msr`` that could not be restored. Its content is
+        known (OBF, ours), so there is nothing to rescue it as."""
+    first_line = (str(message).strip().splitlines() or [""])[0][:300]
+    _report_open("FAILED", name, f"restoring MINFLUX Viewer .msr: {first_line}")
     self._state.log(f"Failed to open '{name}': {message}", "ERROR")
     if not self._is_shutting_down:
         QMessageBox.critical(self, "Open failed",
@@ -510,8 +528,8 @@ def _generate_sim_single(self: MainWindow, p: dict) -> None:
 @gui_action("Open file")
 def _route_file(self: MainWindow, path: str) -> None:
     """
-        Route a single file path to the correct loader based on extension.
-        Unsupported types are reported to the log.
+        Route one file the user named: its extension first, its content second
+        (``core.open_resolution``). Unsupported types are reported to the Log.
         """
     # Opening a file is not always "load a dataset": the registry says what
     # this one should DO. A .msr opens the MSR reader, a ROI set goes to the
@@ -519,15 +537,126 @@ def _route_file(self: MainWindow, path: str) -> None:
     # decided by positive content markers, in a declared order -- the old
     # code tried to load data first and only looked for a filter preset if
     # that raised, so a malformed data file was indistinguishable from one.
-    spec = _formats.resolve_open(path)
-    if spec is _formats.UNDETERMINED:
-        _classify_json_in_background(self, path)
+    # A signature that contradicts the extension, or a missing extension, is
+    # resolved by content -- and said so in the Log and the Console.
+    from minflux_viewer.core.open_resolution import plan_open
+
+    decision = plan_open(path)
+    if decision.spec is _formats.UNDETERMINED:
+        # A file opened by its content keeps that decision while its JSON
+        # kind is found: the WARN is given once the kind is known, and a
+        # failure then is final.
+        _classify_json_in_background(
+            self, path, origin=decision if decision.content_based else None)
         return
-    _dispatch_open(self, path, spec)
+    _act_on_decision(self, decision)
+
+
+def _act_on_decision(self: MainWindow, decision) -> None:
+    """Open, or report, what ``plan_open`` or a rescue decided."""
+    from minflux_viewer.core.open_resolution import Outcome, supported_extensions_text
+
+    name = decision.path.name
+    if decision.spec is None:
+        if decision.outcome is Outcome.NOT_SUPPORTED:
+            self._state.log(f"'{name}' was not opened: {decision.reason}.", "WARN")
+        else:
+            self._state.log(
+                f"Unsupported file type: '{name}' ({decision.reason}). "
+                f"Supported: {supported_extensions_text()}.", "WARN")
+        self._status_label.setText(f"Skipped: {name} (unsupported type)")
+        return
+    if decision.content_based:
+        self._state.log(
+            f"'{name}': {decision.reason} — opening it as {decision.spec.label}.", "WARN")
+    _dispatch_decision(self, decision)
+
+
+def _dispatch_decision(self: MainWindow, decision) -> None:
+    """``_dispatch_open`` carrying *decision*, so a failure knows whether the
+    file was already opened by its content (then it is final)."""
+    self._next_open_decision = decision
+    try:
+        _dispatch_open(self, str(decision.path), decision.spec)
+    finally:
+        self._next_open_decision = None
+
+
+def _take_decision(self: MainWindow, path: str, spec):
+    pending = getattr(self, "_next_open_decision", None)
+    if pending is not None and Path(str(pending.path)) == Path(path) and pending.spec is spec:
+        return pending
+    return by_extension(path, spec)
+
+
+def _current_decision(self: MainWindow, path: str):
+    """The decision being dispatched for *path*, for a route to hand to
+    ``_on_open_failed``; a plain by-extension one when called directly."""
+    current = getattr(self, "_open_in_progress", None)
+    if current is not None and Path(str(current.path)) == Path(path):
+        return current
+    return by_extension(path, None)
+
+
+def _opened_by_content(self: MainWindow, path: str) -> str | None:
+    """The content kind *path* is being opened by -- a rescue, or a file with
+    no usable extension -- else ``None`` (by its extension).
+
+    A route whose reader picks a parser by suffix (a table, a bead table, a
+    ROI set) passes this on: after a rescue the name's parser has already
+    failed, so the content's must be used, not the name's again.
+    """
+    decision = _current_decision(self, path)
+    return decision.content if decision.content_based else None
+
+
+def _on_open_failed(self: MainWindow, decision, message: str, report=None) -> None:
+    """Every open route ends here on failure (rule 3 of ``core.open_resolution``).
+
+        The content is checked once: a different known kind is opened instead,
+        with a WARN naming both. Otherwise *report* shows the original error --
+        one dialog, after the check -- and a content that is recognised but not
+        opened (a macOS ``._`` file, say) is added to the message.
+        """
+    from minflux_viewer.core.format_sniff import KIND_LABELS
+    from minflux_viewer.core.open_resolution import Outcome, rescue_after_failure
+    from minflux_viewer.core.open_resolution import report as record
+
+    if getattr(self, "_is_shutting_down", False):
+        return
+    name = decision.path.name
+    attempted = decision.spec if isinstance(decision.spec, _formats.FormatSpec) else None
+    first_line = (str(message).strip().splitlines() or [""])[0][:300]
+    rescue = None
+    if not decision.content_based:
+        try:
+            rescue = rescue_after_failure(decision.path, attempted, error=first_line)
+        except Exception as exc:                      # noqa: BLE001 - the original error wins
+            record("FAILED", name, f"content check failed: {exc!r}")
+    as_what = f" as {attempted.label}" if attempted is not None else ""
+    if rescue is not None and rescue.spec is not None:
+        record("FAILED", name, f"{as_what.strip()}: {first_line}")
+        what = KIND_LABELS.get(rescue.content or "", rescue.content)
+        self._state.log(
+            f"'{name}' could not be opened{as_what} ({first_line}); its content is "
+            f"{what} — opening it as that instead.", "WARN")
+        if rescue.spec is _formats.UNDETERMINED:
+            _classify_json_in_background(self, str(decision.path), origin=rescue)
+        else:
+            _dispatch_decision(self, rescue)
+        return
+    if rescue is not None and rescue.outcome is Outcome.NOT_SUPPORTED:
+        message = f"{message}\n\nThe file is {KIND_LABELS.get(rescue.content or '', '')}."
+    record("FAILED", name, f"{as_what.strip()}: {first_line}".strip(": "))
+    if report is None:
+        self._on_file_load_failed(name, message)
+    else:
+        report(message)
 
 
 def _classify_json_in_background(self: MainWindow, path: str, *,
-                                 folder_drop: bool = False, target=None) -> None:
+                                 folder_drop: bool = False, target=None,
+                                 origin=None) -> None:
     """Finish classifying a ``.json`` the bounded fast path could not decide.
 
         Whitespace padding, a first record longer than the fast-path read or an
@@ -540,6 +669,9 @@ def _classify_json_in_background(self: MainWindow, path: str, *,
         annotation kind (filter preset, ROI set, sidecar) is then applied to
         that dataset -- by key, so a row closed or moved meanwhile is noticed --
         and never to whichever dataset happens to be active.
+        ``origin``: the content-based decision (``BY-CONTENT`` or ``RESCUED``)
+        this file is being opened by. It is carried through, so the open
+        keeps its provenance and a failure then is final (no second rescue).
         """
     name = Path(path).name
     self._status_label.setText(f"Identifying {name}…")
@@ -548,25 +680,33 @@ def _classify_json_in_background(self: MainWindow, path: str, *,
 
     def work(report):
         report(f"Classifying {name}")
-        return _formats.resolve_open(path, deep=True)
+        return _formats.resolve_open(path, deep=True, extension=".json")
+
+    def failed(message: str) -> None:
+        _load_failed_after_open(self, name, f"classifying its content: {message}")
 
     task = BackgroundTask(work, description=f"Classifying {name}", category="load")
     task.signals.done.connect(
-        lambda spec, _p=path, _f=folder_drop, _t=target: _on_json_classified(
-            self, _p, spec, folder_drop=_f, target=_t))
-    task.signals.failed.connect(
-        lambda message, _n=name: self._on_file_load_failed(_n, message))
+        lambda spec, _p=path, _f=folder_drop, _t=target, _o=origin: _on_json_classified(
+            self, _p, spec, folder_drop=_f, target=_t, origin=_o))
+    task.signals.failed.connect(failed)
     self._begin_file_io(task)
 
 
 @gui_action("Open file")
 def _on_json_classified(self: MainWindow, path: str, spec, *,
-                        folder_drop: bool = False, target=None) -> None:
+                        folder_drop: bool = False, target=None,
+                        origin=None) -> None:
+    from minflux_viewer.core.open_resolution import Outcome
+    from minflux_viewer.core.open_resolution import report as record
+
     if self._is_shutting_down:
         return
     if spec is _formats.UNDETERMINED:       # cannot happen after a deep probe
         spec = None
+    record("CLASSIFIED", path, f"as {spec.label}" if spec is not None else "as nothing known")
     if folder_drop and spec is not None and not spec.folder_scan:
+        record("SKIPPED", path, f"{spec.label}: a dropped folder opens data only")
         self._state.log(f"Folder dropped: not opened (not data): {Path(path).name}. "
                         "Open it on its own to view it.", "INFO")
         return
@@ -579,6 +719,7 @@ def _on_json_classified(self: MainWindow, path: str, spec, *,
         # Dropped on a dataset row: apply it there, never to the active one.
         idx = self._state.index_of(target)
         if idx is None:
+            record("SKIPPED", path, "the dataset it was dropped on has been closed")
             self._state.log(
                 f"'{Path(path).name}' was dropped on a dataset that has since been "
                 "closed; it was not applied to any other.", "WARN")
@@ -588,11 +729,36 @@ def _on_json_classified(self: MainWindow, path: str, spec, *,
     if target is not None:
         self._state.log(f"'{Path(path).name}' is not something to apply to a dataset — "
                         "opening it (the row it was dropped on is not used).")
+    if origin is not None and spec is not None:
+        from dataclasses import replace
+
+        decision = replace(origin, spec=spec)
+        if origin.outcome is Outcome.BY_CONTENT:
+            # Its WARN names the kind, known only now.
+            _act_on_decision(self, decision)
+        else:
+            # A rescue: its WARN was given when the first open failed.
+            _dispatch_decision(self, decision)
+        return
     _dispatch_open(self, path, spec)
 
 
 def _dispatch_open(self: MainWindow, path: str, spec) -> None:
-    """Open *path* as the format *spec* the registry resolved it to."""
+    """Open *path* as the format *spec* resolved for it.
+
+        The decision behind it (by extension, or by content) is kept while the
+        route starts, so the route's failure can go to ``_on_open_failed``.
+        """
+    decision = _take_decision(self, path, spec)
+    previous = getattr(self, "_open_in_progress", None)
+    self._open_in_progress = decision
+    try:
+        _run_route(self, path, spec)
+    finally:
+        self._open_in_progress = previous
+
+
+def _run_route(self: MainWindow, path: str, spec) -> None:
     p   = Path(path)
     ext = p.suffix.lower()
     if spec is not None:
@@ -601,7 +767,7 @@ def _dispatch_open(self: MainWindow, path: str, spec) -> None:
             self._load_roi_json(path)
             return
         if action is _formats.OpenAction.FILTER_DIALOG:
-            self._load_filter_json(path)
+            _open_filter_preset(self, path)
             return
         if action is _formats.OpenAction.METADATA_RECIPE:
             # A recipe needs a dataset to act on, so this asks which one --
@@ -614,7 +780,10 @@ def _dispatch_open(self: MainWindow, path: str, spec) -> None:
             self._open_msr_dialog(path)
             return
         if action is _formats.OpenAction.IMAGE_VIEWER:
-            self._load_tiff(path)
+            if spec.key == "tiff":
+                self._load_tiff(path)
+            else:
+                _load_image(self, path, spec.key)
             return
         if action is _formats.OpenAction.MBM_INFO:
             self._load_mbm_companion(path)
@@ -625,25 +794,62 @@ def _dispatch_open(self: MainWindow, path: str, spec) -> None:
         if action is _formats.OpenAction.SEQUENCE_VIEWER:
             self._open_sequence_file(path)
             return
-    # Dataset and spreadsheet paths still go through content sniffing, which
-    # resolves an extension that disagrees with the bytes (a .npz that is
-    # really an .xlsx, and so on) and reports the mismatch.
-    from minflux_viewer.core.format_sniff import resolve_format
-    fmt, note = resolve_format(path)
-    if note:
-        self._state.log(f"'{p.name}': {note}.", "WARN")
-    loader = _FMT_LOADERS.get(fmt) if fmt else None
+    # Datasets and tables: the loader of the format resolved above. A content
+    # that contradicts the extension was already resolved by
+    # ``core.open_resolution`` before this point.
+    loader = _FMT_LOADERS.get(spec.key) if spec is not None else None
     if loader is None:
+        from minflux_viewer.core.open_resolution import supported_extensions_text
+
         msg = (
             f"Unsupported file type: '{p.name}'  "
                 f"(extension '{ext or '(none)'}' unrecognised and content could "
-                f"not be identified).  Supported: .mat, .npy, .csv, .tsv, .txt, "
-                f".xlsx, .xlsm, .msr, .tif, .tiff, .json, .zarr"
+                f"not be identified).  Supported: {supported_extensions_text()}"
         )
+        _report_open("SKIPPED", p.name, "not a type this application opens")
         self._state.log(msg, "WARN")
         self._status_label.setText(f"Skipped: {p.name} (unsupported type)")
         return
     getattr(self, loader)(path)
+
+
+def _open_filter_preset(self: MainWindow, path: str) -> bool:
+    """Append a filter preset's rows to the active dataset's Filter dialog.
+
+        The preset is read and checked here, once -- its shape and every
+        field value -- so a bad one goes through the common failure path (one
+        dialog, a Log ERROR and its Console record) and no Filter dialog is
+        opened for it. The checked rows are then handed to the dialog, which
+        does not read the file again; a failure while adding them is final
+        too. Returns whether the rows were added.
+        """
+    from minflux_viewer.core.filter_io import load_filter_json
+
+    name = Path(path).name
+    decision = _current_decision(self, path)
+    try:
+        rows = load_filter_json(path)
+    except (OSError, ValueError) as exc:
+        def report(message: str) -> None:
+            self._state.log(f"Could not load filter preset '{name}': {message}", "ERROR")
+            QMessageBox.critical(self, "Load error", message)
+            self._status_label.setText("Load failed.")
+
+        _on_open_failed(self, decision, str(exc), report=report)
+        return False
+    from minflux_viewer.ui.dialogs.filter_dialog import FilterDialog
+
+    try:
+        self._show_filter()
+        dialog = self._filter_dlg            # the active dataset's, set by _show_filter
+        if not isinstance(dialog, FilterDialog):
+            raise RuntimeError("the Filter dialog could not be opened")
+        added = dialog.append_filter_rows(rows, source=name)
+    except (RuntimeError, TypeError, ValueError) as exc:
+        _load_failed_after_open(self, name, f"adding its filters: {exc}")
+        return False
+    _report_open("OPENED", name, f"filter preset, {added} filter(s)")
+    return True
 
 
 def _open_sequence_file(self: MainWindow, path: str) -> None:
@@ -658,13 +864,18 @@ def _open_sequence_file(self: MainWindow, path: str) -> None:
     from minflux_viewer.ui.tools.sequence_viewer import open_sequence_window
 
     source = Path(path)
+    decision = _current_decision(self, path)
     try:
         sequence = load_sequence_file(source)
     except (OSError, ValueError) as exc:
-        self._state.log(f"Could not open sequence '{source.name}': {exc}", "ERROR")
-        QMessageBox.warning(self, "MINFLUX sequence", str(exc))
-        self._status_label.setText(f"Not opened: {source.name}")
+        def report(message: str) -> None:
+            self._state.log(f"Could not open sequence '{source.name}': {message}", "ERROR")
+            QMessageBox.warning(self, "MINFLUX sequence", message)
+            self._status_label.setText(f"Not opened: {source.name}")
+
+        _on_open_failed(self, decision, str(exc), report=report)
         return
+    _report_open("OPENED", source, "in the sequence viewer")
     label = str(sequence.get("id") or source.stem)
     open_sequence_window(
         self, [SequenceSource(label, sequence, str(source))], title=source.name,
@@ -678,12 +889,24 @@ def _open_script_in_editor(self: MainWindow, path: str) -> None:
     """Show a Python script in the Script Editor. Opening never runs it.
 
         A script that would fail, or is still being written, opens exactly like
-        a working one: only reading the file can fail, and that is reported by
-        the caller's ``gui_action`` boundary rather than skipped.
+        a working one: only reading the file can fail, and that goes through
+        the common failure path (one dialog, a Log ERROR, its Console record).
         """
     name = Path(path).name
+    decision = _current_decision(self, path)
     editor = self._show_script_editor()
-    editor.open_script_file(path)
+    try:
+        editor.open_script_file(path)
+    except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+        def report(message: str) -> None:
+            # The wording of the Open file boundary this used to reach.
+            self._state.log(f"Open file failed: script '{name}': {message}", "ERROR")
+            QMessageBox.critical(self, "Open file", message)
+            self._status_label.setText("Open failed.")
+
+        _on_open_failed(self, decision, str(exc), report=report)
+        return
+    _report_open("OPENED", name, "in the Script Editor (not run)")
     self._state.log(f"Opened script '{name}' in the Script Editor (not run).", "INFO")
     self._status_label.setText(f"Opened script {name}.")
 
@@ -691,59 +914,110 @@ def _open_script_in_editor(self: MainWindow, path: str) -> None:
 def _route_path(self: MainWindow, path: str) -> None:
     """
         Route a path that may be a file OR a directory.
-        Directories are scanned for all supported files (non-recursive).
+
+        A directory that is itself a dataset (a ``.zarr`` store, or one
+        recognised by its content) opens as one; any other folder is scanned
+        by its declared policy (``core.folder_policy.MAIN_WINDOW_FOLDER``).
         """
     p = Path(path)
-    # A Zarr dataset is a directory with a data suffix, not a folder to
-    # scan.  Route it as one dataset before the generic folder branch.
-    if p.is_dir() and p.suffix.lower() == ".zarr":
-        self._route_file(path)
-        return
     if p.is_dir():
-        # Data only: a folder drop means "open the data in it", and the
-        # analysis scripts that often sit beside it are not opened.
-        candidates = sorted(
-            f for f in p.iterdir()
-            if f.is_file() and f.suffix.lower() in _FOLDER_SCAN_EXTS
-        )
+        from minflux_viewer.core.open_resolution import Outcome, plan_open
+
+        decision = plan_open(p)
+        if decision.spec is not None or decision.outcome is Outcome.NOT_SUPPORTED:
+            _act_on_decision(self, decision)
+            return
+        _open_folder(self, p)
+        return
+    self._route_file(path)
+
+
+def _open_folder(self: MainWindow, folder: Path) -> None:
+    """Open the data in a dropped (or named) folder, by its declared policy.
+
+        Its direct children only; ``.zarr`` stores inside it are items; system
+        files, links, sub-folders and other types are skipped and named in the
+        Console. Kinds that are not data (images, sequences, scripts) are
+        listed in the Log, not opened. Above the policy's limit the user
+        confirms before anything opens.
+        """
+    from minflux_viewer.core.folder_policy import MAIN_WINDOW_FOLDER, scan_folder
+    from minflux_viewer.core.open_resolution import report as record
+
+    policy = MAIN_WINDOW_FOLDER
+    scan = scan_folder(folder, policy)
+    for line in scan.skipped_summary():
+        record("SKIPPED", folder, line)
+    found: list[Path] = []
+    not_opened: list[Path] = []
+    undecided: list[Path] = []          # .json the fast path cannot decide
+    for item in scan.items:
+        if item.is_dir():
+            found.append(item)
+            continue
         # The extension is not enough: a kind that shares one with data (a
         # sequence .json) declares by its format whether a folder drop opens
         # it. Each candidate is resolved -- a bounded read -- and its folder
         # policy applied.
-        found: list[Path] = []
-        not_opened: list[Path] = []
-        undecided: list[Path] = []          # .json the fast path cannot decide
-        for f in candidates:
-            spec = _formats.resolve_open(f)
-            if spec is _formats.UNDETERMINED:
-                undecided.append(f)
-                continue
-            (found if spec is None or spec.folder_scan else not_opened).append(f)
+        spec = _formats.resolve_open(item)
+        if spec is _formats.UNDETERMINED:
+            undecided.append(item)
+            continue
+        (found if spec is None or spec.folder_scan else not_opened).append(item)
+    for item in not_opened:
+        record("SKIPPED", item, "not data (open it on its own to view it)")
+    if not_opened:
+        self._state.log(
+            f"Folder dropped: not opened (not data): "
+            f"{', '.join(f.name for f in not_opened)}. Open them on their own "
+            "to view them.", "INFO")
+    if scan.truncated:
+        self._state.log(
+            f"Folder '{folder.name}' holds more than {policy.max_entries:,} entries; "
+            "only the first were looked at.", "WARN")
+    count = len(found) + len(undecided)
+    if policy.confirm_above is not None and count > policy.confirm_above:
+        if not _confirm_folder_open(self, folder, count):
+            self._state.log(f"Folder dropped: opening {count} item(s) from "
+                            f"'{folder.name}' cancelled.", "INFO")
+            self._status_label.setText(f"Cancelled: {folder.name}")
+            return
+    if found:
+        skipped = (f"; {len(scan.skipped)} other entries skipped (listed in the Console)"
+                   if scan.skipped else "")
+        self._state.log(
+            f"Folder dropped: found {len(found)} supported file(s) in '{folder.name}'"
+            f"{skipped}", "INFO")
+        # Through the batch router, so a folder holding a data file
+        # and its recipe pairs them exactly as dropping both does.
+        self.route_paths([str(f) for f in found])
+    # Classified off the UI thread, the folder policy applied when known.
+    for item in undecided:
+        _classify_json_in_background(self, str(item), folder_drop=True)
+    if not found and not undecided:
+        from minflux_viewer.core.open_resolution import supported_extensions_text
+
         if not_opened:
-            self._state.log(
-                f"Folder dropped: not opened (not data): "
-                f"{', '.join(f.name for f in not_opened)}. Open them on their own "
-                "to view them.", "INFO")
-        if found:
-            self._state.log(
-                f"Folder dropped: found {len(found)} supported file(s) in '{p.name}'",
-                "INFO",
-            )
-            # Through the batch router, so a folder holding a data file
-            # and its recipe pairs them exactly as dropping both does.
-            self.route_paths([str(f) for f in found])
-        # Classified off the UI thread, the folder policy applied when known.
-        for f in undecided:
-            _classify_json_in_background(self, str(f), folder_drop=True)
-        if not found and not undecided:
-            msg = (
-                f"Folder '{p.name}' contains no supported files "
-                    f"(.mat, .npy, .csv, .tsv, .xlsx, .xlsm, .msr, .tif, .tiff, .json, .zarr)."
-            )
-            self._state.log(msg, "WARN")
-            self._status_label.setText(f"No supported files in folder: {p.name}")
-    else:
-        self._route_file(path)
+            msg = (f"Folder '{folder.name}' contains no supported files to open as "
+                   "data (the files that are not data are named above).")
+        else:
+            msg = (f"Folder '{folder.name}' contains no supported files "
+                   f"({supported_extensions_text()}).")
+        if scan.skipped:
+            msg += f" {len(scan.skipped)} entries skipped (listed in the Console)."
+        self._state.log(msg, "WARN")
+        self._status_label.setText(f"No supported files in folder: {folder.name}")
+
+
+def _confirm_folder_open(self: MainWindow, folder: Path, count: int) -> bool:
+    """Ask before a folder drop opens more than the policy's limit."""
+    answer = QMessageBox.question(
+        self, "Open folder",
+        f"'{folder.name}' holds {count} files to open, each as its own dataset or "
+        "window.\n\nOpen all of them?",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No)
+    return answer == QMessageBox.StandardButton.Yes
 
 
 def _start_dataset_load(self: MainWindow, path: str, loader, *, kind: str) -> None:
@@ -760,13 +1034,14 @@ def _start_dataset_load(self: MainWindow, path: str, loader, *, kind: str) -> No
     task = BackgroundTask(
         work, description=f"Loading {name}", category="load"
     )
+    decision = _current_decision(self, path)
     task.signals.done.connect(
         lambda dataset, _n=name, _k=kind: self._on_dataset_loaded(
             dataset, _n, _k
         )
     )
     task.signals.failed.connect(
-        lambda message, _n=name: self._on_file_load_failed(_n, message)
+        lambda message, _d=decision: _on_open_failed(self, _d, message)
     )
     self._begin_file_io(task)
 
@@ -777,13 +1052,22 @@ def _on_dataset_loaded(self: MainWindow, dataset, name: str, kind: str) -> None:
     try:
         self._state.add_dataset(dataset)
     except Exception as exc:  # noqa: BLE001 - Qt callback boundary
-        self._on_file_load_failed(name, str(exc))
+        _load_failed_after_open(self, name, str(exc))
         return
     self._state.log(
         f"Opened {kind} '{name}' ({dataset.prop.num_loc:,} localizations).",
         "INFO",
     )
+    _report_open("OPENED", name, f"{kind}, {dataset.prop.num_loc:,} localizations")
     self._status_label.setText(f"Opened {name}.")
+
+
+def _load_failed_after_open(self: MainWindow, name: str, message: str) -> None:
+    """A failure after the file itself was read (building or adding the
+        dataset): nothing to rescue, so its record and the one error."""
+    first_line = (str(message).strip().splitlines() or [""])[0][:300]
+    _report_open("FAILED", name, first_line)
+    self._on_file_load_failed(name, message)
 
 
 def _on_file_load_failed(self: MainWindow, name: str, message: str) -> None:
@@ -832,12 +1116,15 @@ def _load_zarr(self: MainWindow, path: str) -> None:
         report(f"Read {name}: {len(project.datasets)} dataset(s)")
         return project
     task = _ZarrIoTask(work, description=f"Opening {name}")
+    decision = _current_decision(self, path)
     task.signals.stage.connect(
         lambda text: self._state.status_progress(text))
     task.signals.done.connect(
         lambda project: self._on_zarr_loaded(project, name))
     task.signals.failed.connect(
-        lambda message: self._on_zarr_io_failed(name, message, "Load error"))
+        lambda message, _d=decision: _on_open_failed(
+            self, _d, message,
+            report=lambda text: self._on_zarr_io_failed(name, text, "Load error")))
     self._begin_zarr_io(task)
 
 
@@ -902,10 +1189,13 @@ def _on_zarr_loaded(self: MainWindow, project, name: str) -> None:
         if grouped and indices and self._state.prefs.get("data", {}).get("show_render", True):
             self._show_render(indices[0])
     except Exception as exc:                                # noqa: BLE001
+        # Read, but not installed: final, with its record (nothing to rescue).
+        _report_open("FAILED", name, (str(exc).strip().splitlines() or [""])[0][:300])
         self._on_zarr_io_failed(name, str(exc), "Load error")
         return
     self._state.log(
         f"Opened '{name}': {len(project.datasets)} dataset(s).")
+    _report_open("OPENED", name, f"Zarr, {len(project.datasets)} dataset(s)")
     self._status_label.setText(f"Opened {name}.")
 
 
@@ -957,21 +1247,23 @@ def _load_mbm_companion(self: MainWindow, path: str) -> None:
     name = Path(path).name
     self._status_label.setText(f"Loading {name}…")
     self._state.log(f"Opening MBM companion: {path}", "INFO")
+    content = _opened_by_content(self, path)
     def work(report):
         from minflux_viewer.core.mbm_file import read_mbm_points
         from minflux_viewer.plugins.msr_reader.beads_drift import extract_bead_drift
         report(f"Reading {name}")
-        points = read_mbm_points(path)
+        points = read_mbm_points(path, content=content)
         beads = extract_bead_drift(points, {}, [])
         return points, beads
     task = BackgroundTask(
         work, description=f"Loading {name}", category="load"
     )
+    decision = _current_decision(self, path)
     task.signals.done.connect(
         lambda result, _n=name: self._on_mbm_companion_loaded(_n, result)
     )
     task.signals.failed.connect(
-        lambda message, _n=name: self._on_file_load_failed(_n, message)
+        lambda message, _d=decision: _on_open_failed(self, _d, message)
     )
     self._begin_file_io(task)
 
@@ -983,6 +1275,7 @@ def _on_mbm_companion_loaded(self: MainWindow, name: str, result) -> None:
     if not beads:
         msg = (f"'{name}' is an MBM bead table but carries no usable bead "
                    "traces (no gri / xyz / tim rows).")
+        _report_open("SKIPPED", name, "MBM bead table without usable bead traces")
         self._state.log(msg, "WARN")
         QMessageBox.information(self, "MBM companion", msg)
         self._status_label.setText(f"Skipped: {name} (no bead traces)")
@@ -991,12 +1284,17 @@ def _on_mbm_companion_loaded(self: MainWindow, name: str, result) -> None:
     from minflux_viewer.ui.tools.mbm_info_window import MbmInfoWindow
     # No localizations accompany a companion file, so there is no data
     # region box to draw the beads against.
-    win = MbmInfoWindow(
-        name, beads, data_bounds_nm=None, prefs=self._state.prefs)
-    show_modeless(win, self)
+    try:
+        win = MbmInfoWindow(
+            name, beads, data_bounds_nm=None, prefs=self._state.prefs)
+        show_modeless(win, self)
+    except (KeyError, IndexError, RuntimeError, TypeError, ValueError) as exc:
+        _load_failed_after_open(self, name, f"showing its beads: {exc}")
+        return
     self._state.log(
         f"Opened MBM companion '{name}': {len(beads)} bead(s), "
             f"{int(points.size):,} recorded position(s).")
+    _report_open("OPENED", name, f"MBM bead table, {len(beads)} bead(s)")
     self._status_label.setText(f"MBM info: {name}")
 
 
@@ -1013,7 +1311,10 @@ def _load_spreadsheet(self: MainWindow, path: str) -> None:
     self._status_label.setText(f"Loading {Path(path).name}…")
     self._state.log(f"Opening spreadsheet: {path}", "INFO")
     from minflux_viewer.ui.dialogs.spreadsheet_import_dialog import minflux_direct_load_kind
-    kind = minflux_direct_load_kind(path)
+    # After a rescue the name's table reader has already failed (a CSV named
+    # .xlsx): the content it was rescued as picks the reader from here on.
+    content = _opened_by_content(self, path)
+    kind = minflux_direct_load_kind(path, content=content)
     if kind is not None:
         from minflux_viewer.core.loader_format_readers import load_csv
         self._state.log(
@@ -1031,17 +1332,18 @@ def _load_spreadsheet(self: MainWindow, path: str) -> None:
     name = Path(path).name
     def work(report):
         report(f"Reading spreadsheet preview for {name}")
-        return read_table_preview(path)
+        return read_table_preview(path, content=content)
     task = BackgroundTask(
         work, description=f"Inspecting {name}", category="load"
     )
+    decision = _current_decision(self, path)
     task.signals.done.connect(
         lambda table, _p=prefs, _s=apply_sidecar: self._on_spreadsheet_preview(
             table, _p, _s
         )
     )
     task.signals.failed.connect(
-        lambda message, _n=name: self._on_file_load_failed(_n, message)
+        lambda message, _d=decision: _on_open_failed(self, _d, message)
     )
     self._begin_file_io(task)
 
@@ -1054,11 +1356,12 @@ def _on_spreadsheet_preview(self: MainWindow, table, prefs: dict, apply_sidecar:
         build_spreadsheet_dataset,
     )
     dialog = SpreadsheetMappingDialog(table, prefs=prefs, parent=self)
+    name = Path(table.path).name
     if dialog.exec() != QDialog.DialogCode.Accepted:
+        _report_open("SKIPPED", name, "spreadsheet import cancelled by the user")
         self._status_label.setText("Spreadsheet import cancelled.")
         return
     spec = dialog.dataset_build_spec()
-    name = Path(table.path).name
     def work(report):
         report(f"Building dataset from {name}")
         return build_spreadsheet_dataset(
@@ -1073,7 +1376,7 @@ def _on_spreadsheet_preview(self: MainWindow, table, prefs: dict, apply_sidecar:
         )
     )
     task.signals.failed.connect(
-        lambda message, _n=name: self._on_file_load_failed(_n, message)
+        lambda message, _n=name: _load_failed_after_open(self, _n, message)
     )
     self._begin_file_io(task)
 
@@ -1117,17 +1420,33 @@ def _open_image_viewer(self: MainWindow, source, key: str, *, initial_series_ind
     )
 
 
+#: Image kinds the viewer opens: registry key -> (module, source class, noun).
+_IMAGE_SOURCES: dict[str, tuple[str, str, str]] = {
+    "tiff": ("minflux_viewer.core.tiff_source", "TiffImageSource", "TIFF"),
+    "raster_image": ("minflux_viewer.core.raster_image_source", "RasterImageSource", "image"),
+    "hdf5_image": ("minflux_viewer.core.hdf5_image_source", "Hdf5ImageSource", "HDF5 image"),
+    "vector_image": ("minflux_viewer.core.vector_image_source", "VectorImageSource", "drawing"),
+}
+
+
 def _load_tiff(self: MainWindow, path: str) -> None:
-    self._status_label.setText(f"Opening TIFF {Path(path).name}…")
-    self._state.log(f"Opening TIFF: {path}", "INFO")
+    _load_image(self, path, "tiff")
+
+
+def _load_image(self: MainWindow, path: str, kind: str = "tiff") -> None:
+    """Open an image file in the standalone image viewer (never a dataset)."""
+    module_name, class_name, noun = _IMAGE_SOURCES[kind]
+    self._status_label.setText(f"Opening {noun} {Path(path).name}…")
+    self._state.log(f"Opening {noun}: {path}", "INFO")
     resolved = str(Path(path).resolve())
+    decision = _current_decision(self, path)
     def work(report):
-        from minflux_viewer.core.tiff_source import TiffImageSource
-        report(f"Reading TIFF metadata for {Path(path).name}")
-        return TiffImageSource(path)
+        from importlib import import_module
+        report(f"Reading {noun} metadata for {Path(path).name}")
+        return getattr(import_module(module_name), class_name)(path)
     task = BackgroundTask(
         work,
-        description=f"Opening TIFF {Path(path).name}",
+        description=f"Opening {noun} {Path(path).name}",
         category="load",
         discard_result=lambda source: source.close(),
     )
@@ -1137,9 +1456,7 @@ def _load_tiff(self: MainWindow, path: str) -> None:
         )
     )
     task.signals.failed.connect(
-        lambda message, _n=Path(path).name: self._on_file_load_failed(
-            _n, message
-        )
+        lambda message, _d=decision: _on_open_failed(self, _d, message)
     )
     self._begin_file_io(task)
 
@@ -1153,15 +1470,20 @@ def _on_tiff_source_loaded(self: MainWindow, source, path: str, resolved: str) -
         # Series dropdown (no separate chooser dialog).
         self._open_image_viewer(source, f"{resolved}#img")
     except Exception as exc:  # noqa: BLE001 - Qt callback boundary
+        # The first plane is read as the window is built: a file whose
+        # metadata read but whose pixels do not fails here, and that is final
+        # (same kind, nothing to rescue). A window that failed has released
+        # itself and the source; closing the source again is harmless.
         source.close()
-        self._on_file_load_failed(Path(path).name, str(exc))
+        _load_failed_after_open(self, Path(path).name, str(exc))
         return
     try:
         self._state._record_recent(resolved)
         self._mark_recent_menu_stale()
-    except Exception:
-        pass
-    self._status_label.setText(f"TIFF opened: {Path(path).name}")
+    except (OSError, RuntimeError, TypeError, ValueError):
+        pass                    # a recent-files entry is not worth failing an open
+    _report_open("OPENED", path, "in the image viewer")
+    self._status_label.setText(f"Image opened: {Path(path).name}")
 
 
 def _load_json(self: MainWindow, path: str) -> None:
@@ -1184,6 +1506,7 @@ def _load_json(self: MainWindow, path: str) -> None:
             QMessageBox.StandardButton.Cancel,
         )
         if choice != QMessageBox.StandardButton.Yes:
+            _report_open("SKIPPED", source, "very large JSON, cancelled by the user")
             self._status_label.setText("JSON load cancelled.")
             return
     from minflux_viewer.core.loader_format_readers import load_json
@@ -1193,13 +1516,19 @@ def _load_json(self: MainWindow, path: str) -> None:
 def _load_roi_json(self: MainWindow, path: str) -> None:
     """Load a native ROI-set file (.json / .roi / .zip) into the ROI Manager,
         attaching the ROIs to the active dataset and revealing them."""
+    decision = _current_decision(self, path)
     try:
-        records = self._state.rois.load(path)
+        records = self._state.rois.load(path, content=_opened_by_content(self, path))
     except Exception as exc:
-        self._state.log(f"Failed to load ROI file '{Path(path).name}': {exc}", "ERROR")
-        QMessageBox.critical(self, "Open ROI set", str(exc))
-        self._status_label.setText("Load failed.")
+        def report(message: str) -> None:
+            self._state.log(f"Failed to load ROI file '{Path(path).name}': {message}",
+                            "ERROR")
+            QMessageBox.critical(self, "Open ROI set", message)
+            self._status_label.setText("Load failed.")
+
+        _on_open_failed(self, decision, str(exc), report=report)
         return
+    _report_open("OPENED", path, f"ROI set, {len(records)} ROI(s)")
     idx = self._state.active_idx
     from minflux_viewer.core.roi_scope import with_owner
     for r in records:
@@ -1316,6 +1645,9 @@ def _sidecar_for_load(self: MainWindow, path) -> bool:
     key = str(side.resolve()).casefold()
     if key in self._batch_sidecars:
         self._batch_sidecars_used.add(key)
+        # Its own record: the batch skips a sidecar its data consumed.
+        _report_open("OPENED", side.name,
+                     f"processing metadata, applied to '{Path(path).name}' as it loads")
         self._state.log(
             f"'{side.name}' was dropped together with its data — applying "
                 "it without asking.")
@@ -1335,21 +1667,31 @@ def _open_metadata_sidecar(self: MainWindow, path: str) -> None:
     from minflux_viewer.core.loader_metadata_recipe import read_metadata_file
     from minflux_viewer.ui.dialogs.metadata_apply_dialog import APPLY, KEEP, ask_apply_metadata
     name = Path(path).name
+    decision = _current_decision(self, path)
     meta = read_metadata_file(path)
     if meta is None:
-        self._state.log(
-            f"'{name}' is not a readable processing metadata file.", "ERROR")
-        self._status_label.setText(f"Skipped: {name}")
+        def report(message: str) -> None:
+            self._state.log(f"'{name}' {message}.", "ERROR")
+            self._status_label.setText(f"Skipped: {name}")
+
+        _on_open_failed(self, decision, "is not a readable processing metadata file",
+                        report=report)
         return
     choice, index = ask_apply_metadata(self, name, meta, self._state.datasets)
     if choice == APPLY and index is not None:
-        self.apply_metadata_to_dataset(index, meta, name)
+        target = self._state.datasets[index].name if 0 <= index < len(self._state.datasets) else "?"
+        if self.apply_metadata_to_dataset(index, meta, name):
+            _report_open("OPENED", name, f"processing metadata, applied to '{target}'")
+        else:                            # reported by apply_metadata_to_dataset
+            _report_open("FAILED", name, f"processing metadata could not be applied to '{target}'")
         self._status_label.setText(f"Applied {name}.")
         return
     if choice == KEEP:
         self._remember_pending_metadata(path, meta)
+        _report_open("OPENED", name, "processing metadata, held for the next dataset loaded")
         self._status_label.setText(f"Holding {name}.")
         return
+    _report_open("SKIPPED", name, "processing metadata, cancelled by the user")
     self._state.log(f"Processing metadata '{name}' cancelled.")
     self._status_label.setText(f"Cancelled: {name}")
 
@@ -1393,6 +1735,7 @@ def drop_file_on_dataset(self: MainWindow, idx: int, path: str) -> bool:
         try:
             spec = _formats.resolve_open(p)
         except Exception as exc:
+            _report_open("FAILED", p.name, f"dropped on '{ds.name}': {exc}")
             self._state.log(f"Drop on '{ds.name}': could not read '{p.name}': {exc}",
                             "ERROR")
             return False
@@ -1424,11 +1767,18 @@ def drop_file_on_dataset(self: MainWindow, idx: int, path: str) -> bool:
         self._route_path(str(p))
         return True
     if ext in _SUPPORTED_EXTS or (p.is_dir() and ext == ".zarr"):
-        self._state.log(
-            f"Drop on '{ds.name}': '{p.name}' is a data file — opening it "
-                "as a new dataset (the row it was dropped on is not used).")
+        spec = _formats.resolve_open(p) if p.is_file() else None
+        if spec is not None and spec.action is _formats.OpenAction.IMAGE_VIEWER:
+            self._state.log(
+                f"Drop on '{ds.name}': '{p.name}' is an image — opening it in the "
+                    "image viewer (the row it was dropped on is not used).")
+        else:
+            self._state.log(
+                f"Drop on '{ds.name}': '{p.name}' is a data file — opening it "
+                    "as a new dataset (the row it was dropped on is not used).")
         self._route_path(str(p))
         return True
+    _report_open("SKIPPED", p.name, f"dropped on '{ds.name}': cannot be applied to a dataset")
     self._state.log(
         f"Drop on '{ds.name}': '{p.name}' cannot be applied to a dataset "
             "(drop it on the main window to open it).", "WARN")
@@ -1440,7 +1790,8 @@ def _drop_filter_file(self: MainWindow, idx: int, path: Path) -> bool:
     # The filter dialog is dataset-owned and keyed by the ACTIVE index, so
     # the dropped-on dataset has to become active for its rows to land there.
     self._state.set_active(idx)
-    self._load_filter_json(str(path))
+    if not _open_filter_preset(self, str(path)):
+        return True                      # handled: the error was reported once
     self._state.log(
         f"Filters from '{path.name}' added to "
             f"'{self._state.datasets[idx].name}'.", dataset_idx=idx)
@@ -1466,6 +1817,7 @@ def _drop_metadata_sidecar(self: MainWindow, idx: int, path: Path) -> bool:
     ds = self._state.datasets[idx]
     meta = read_metadata_file(path)
     if meta is None:
+        _report_open("FAILED", path, "not a readable processing metadata file")
         self._state.log(
             f"'{path.name}' is not a readable processing metadata file.",
             "ERROR")
@@ -1484,9 +1836,14 @@ def _drop_metadata_sidecar(self: MainWindow, idx: int, path: Path) -> bool:
         QMessageBox.StandardButton.Apply,
     )
     if answer != QMessageBox.StandardButton.Apply:
+        _report_open("SKIPPED", path, "processing metadata, cancelled by the user")
         self._state.log(f"Processing metadata '{path.name}' cancelled.")
         return True
-    return self.apply_metadata_to_dataset(idx, meta, path.name)
+    applied = self.apply_metadata_to_dataset(idx, meta, path.name)
+    _report_open("OPENED" if applied else "FAILED", path,
+                 f"processing metadata, {'applied' if applied else 'not applied'} "
+                 f"to '{ds.name}'")
+    return applied
 
 
 def _drop_confocal_tiff(self: MainWindow, idx: int, path: Path) -> bool:

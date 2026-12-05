@@ -916,15 +916,19 @@ def load_csv(path: str | Path, prefs: dict | None = None, *,
     if not path.exists():
         raise FileNotFoundError(f"File not found: {path}")
 
+    from .format_sniff import file_text_encoding
+
+    # UTF-8 (with or without a byte-order mark), or UTF-16 when it has one.
+    codec = file_text_encoding(path)
     # Sniff delimiter (comma or tab)
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    with open(path, newline="", encoding=codec) as f:
         sample = f.read(4096)
     dialect = _csv.Sniffer().sniff(sample, delimiters=",\t;")
 
     # Read the header once.  Values are collected in compact C double arrays,
     # rather than a Python list of one dict per row; the latter made reopening
     # a large canonical CSV needlessly consume multiple gigabytes.
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    with open(path, newline="", encoding=codec) as f:
         reader = _csv.reader(f, dialect)
         try:
             raw_cols = next(reader)
@@ -946,6 +950,7 @@ def load_csv(path: str | Path, prefs: dict | None = None, *,
     canonical_names = set(col_map.values())
     if (
         dialect.delimiter == ","
+        and codec != "utf-16"
         and {"loc_x", "loc_y", "loc_z", "itr", "vld"} <= header_names
         and all(str(raw).strip().lower() == str(raw).strip() for raw in raw_cols)
     ):
@@ -986,7 +991,7 @@ def load_csv(path: str | Path, prefs: dict | None = None, *,
         buffers = {raw: array("d") for raw in raw_cols}
         bad_columns: set[str] = set()
         n = 0
-        with open(path, newline="", encoding="utf-8-sig") as f:
+        with open(path, newline="", encoding=codec) as f:
             reader = _csv.reader(f, dialect)
             next(reader, None)
             for row in reader:
