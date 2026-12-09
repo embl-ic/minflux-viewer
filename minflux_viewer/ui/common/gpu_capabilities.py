@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import psutil
 
 # GLScatterPlotItem uploads one vec3 position and one vec4 colour per marker.
@@ -90,9 +91,13 @@ def _free_gpu_memory_bytes(gl) -> int | None:
             if free_kib > 0:
                 return free_kib * 1024
         if "GL_ATI_meminfo" in extensions:
-            # VBO_FREE_MEMORY_ATI; first integer is free memory in KiB.
-            values = gl.glGetIntegerv(0x87FB)
-            free_kib = int(values[0] if hasattr(values, "__len__") else values)
+            # VBO_FREE_MEMORY_ATI returns FOUR integers in KiB (total free, largest
+            # block, auxiliary free, largest auxiliary block). PyOpenGL sizes its
+            # own output for one, so the driver would write 12 bytes past it and
+            # corrupt the heap. Pass a buffer that holds all four.
+            values = np.zeros(4, dtype=np.int32)
+            gl.glGetIntegerv(0x87FB, values)
+            free_kib = int(values[0])
             if free_kib > 0:
                 return free_kib * 1024
     except Exception:
