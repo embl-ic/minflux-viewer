@@ -156,6 +156,12 @@ def gather_msr_bead_drift(datasets, mbm_map, meta_map=None) -> list[dict]:
     the reader dialog stays independent of the shared global ``state``; it falls
     back to that global when not given (back-compat).
     """
+    from ...msr.entry_identity import (
+        dataset_items,
+        entry_component,
+        entry_title,
+        recorded_mbm_metadata,
+    )
     from ...msr.io import read_zarr_attrs
 
     if meta_map is None:
@@ -163,15 +169,17 @@ def gather_msr_bead_drift(datasets, mbm_map, meta_map=None) -> list[dict]:
         meta_map = getattr(_state, "mbm_meta_map", {}) or {}
     meta_map = meta_map or {}
     out: list[dict] = []
-    for d in datasets or []:
-        name = d.get("display_name") or d.get("did") or "dataset"
+    parsed = {"datasets": list(datasets or [])}
+    for key, d in dataset_items(parsed):
+        name = entry_title(parsed, key, d)
         store = d.get("zroot")
-        points = (mbm_map or {}).get(name)
-        if store is None or points is None or not getattr(points, "size", 0):
+        points = entry_component(parsed, key, d, "_mbm", mbm_map or {})
+        if points is None or not getattr(points, "size", 0):
             continue
         # Prefer the translated legacy MBM metadata; else read the modern in-store
         # zarr attrs.
-        meta = meta_map.get(name) or {}
+        meta = recorded_mbm_metadata(
+            d, entry_component(parsed, key, d, "_mbm_meta", meta_map)) or {}
         pbg = meta.get("points_by_gri") or {}
         used = meta.get("used") or []
         if not pbg or not used:
@@ -184,5 +192,5 @@ def gather_msr_bead_drift(datasets, mbm_map, meta_map=None) -> list[dict]:
                 pass
         beads = extract_bead_drift(points, pbg, used)
         if beads:
-            out.append({"name": name, "beads": beads})
+            out.append({"key": key, "name": name, "beads": beads})
     return out

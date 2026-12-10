@@ -31,12 +31,15 @@ def state_namespace_for(parsed: dict):
     """
     from types import SimpleNamespace
 
-    mfx_map = dict((parsed or {}).get("mfx_map") or {})
-    mbm_map = dict((parsed or {}).get("mbm_map") or {})
+    from .entry_identity import component_map
+
+    parsed = parsed or {}
+    mfx_map = component_map(parsed, "_mfx", parsed.get("mfx_map") or {})
+    mbm_map = component_map(parsed, "_mbm", parsed.get("mbm_map") or {})
     return SimpleNamespace(
         mfx_map=mfx_map,
         mbm_map=mbm_map,
-        mbm_meta_map=dict((parsed or {}).get("mbm_meta_map") or {}),
+        mbm_meta_map=component_map(parsed, "_mbm_meta", parsed.get("mbm_meta_map") or {}),
         mfx=next(iter(mfx_map.values()), None),
         mbm=next(iter(mbm_map.values()), None),
     )

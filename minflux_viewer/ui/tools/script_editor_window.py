@@ -66,7 +66,7 @@ if ds is not None:
 """
 
 
-_API_HELP = """MINFLUX Viewer scripting API 1.4
+_API_HELP = """MINFLUX Viewer scripting API 1.5
 
 Scripts run inside the current viewer session. The runtime module `mfv` is
 bound to the live application state, and is the same object a plugin receives
@@ -168,6 +168,12 @@ Compatibility
   mfv.io.load(path, apply_sidecar=False)
   mfv.io.save(ds, path, fmt="npy", content="raw", filter_mode="flag")
   mfv.io.batch(paths, output_dir, process, operation="my-tool@1", parameters={})
+  mfv.io.msr.job().add_file(path).include("all").output(directory=out).convert()
+  mfv.io.msr.read(path) is a context manager: entries, dataset(key), sequences(key),
+  mbm(key), metadata(key), images and image(raw_index). It never registers datasets.
+  MSR conversion uses existing-path conflicts (error/skip/overwrite), no receipts
+  or content-verified resume. Use convert(progress=task.progress,
+  check_cancelled=task.check_cancelled) inside mfv.run.background.
   I/O is synchronous and detached: use run.background for GUI responsiveness.
   Batch is sequential, fail-fast, never overwrites, and supports hash-verified
   resume=True. Supply check_cancelled=task.check_cancelled, progress=task.progress.
@@ -299,7 +305,8 @@ _COMPLETION_MAP = {
         "method_text()",
         "last_run()",
     ],
-    "mfv.io": ["load()", "save()", "batch()"],
+    "mfv.io": ["load()", "save()", "batch()", "msr"],
+    "mfv.io.msr": ["job()", "read()", "from_config()"],
     "mfv.viewer": [
         "render()",
         "scatter()",

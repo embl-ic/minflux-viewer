@@ -69,6 +69,7 @@ class OpenAction(str, Enum):
     MBM_INFO = "mbm_info"                # standalone bead table -> MBM info window
     SCRIPT_EDITOR = "script_editor"      # Python script -> Script Editor, never run
     SEQUENCE_VIEWER = "sequence_viewer"  # MINFLUX acquisition sequence -> read-only viewer
+    METADATA_VIEWER = "metadata_viewer"  # marked MSR conversion metadata/manifest
     UNDETERMINED = "undetermined"        # .json the fast probe could not decide -> classify off the UI thread
 
 
@@ -245,6 +246,12 @@ FORMATS: tuple[FormatSpec, ...] = (
         notes="core.vector_image_source: Qt's SVG and PDF readers draw a pixel "
               "preview on white; each PDF page is a series, drawn when shown. A "
               "preview only -- zooming enlarges its pixels.",
+    ),
+    FormatSpec(
+        "msr_export_metadata", "MSR conversion metadata", (".json",),
+        OpenAction.METADATA_VIEWER, detect_order=9, folder_scan=False,
+        detect="minflux_viewer.core.msr_export_metadata:is_msr_export_metadata",
+        notes="Versioned conversion manifests, MBM and source metadata; never localization input.",
     ),
     # --- things that act on an existing dataset ---------------------------
     FormatSpec(

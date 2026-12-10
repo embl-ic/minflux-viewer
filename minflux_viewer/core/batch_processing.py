@@ -85,10 +85,10 @@ def _inventory(path: Path, check: Checkpoint, *, exclude_receipt: bool = False) 
 
 
 def _inputs(source: Path, apply_sidecar: bool, check: Checkpoint) -> dict[str, Any]:
-    from .save import metadata_sidecar_path
+    from .save import existing_metadata_sidecar_path
 
     data: dict[str, Any] = {"path": str(source), "sha256": _inventory(source, check)}
-    sidecar = metadata_sidecar_path(source)
+    sidecar = existing_metadata_sidecar_path(source)
     if apply_sidecar and not source.name.lower().endswith((".zarr", ".zarr.zip")):
         data["sidecar_sha256"] = _hash(sidecar, check) if sidecar.exists() else None
     return data

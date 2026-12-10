@@ -340,9 +340,12 @@ class DataWindow(QWidget):
 
 def _display_name(ds: MinfluxDataset) -> str:
     """Return the user-facing dataset name shown below the dialog title."""
-    if ds.metadata.get("msr_source_path") and ds.metadata.get("msr_dataset_key"):
+    label = ds.metadata.get("msr_dataset_name") or ds.metadata.get("msr_dataset_key")
+    if ds.metadata.get("msr_source_path") and label:
         msr_name = Path(str(ds.metadata["msr_source_path"])).name
-        return f"{msr_name} | {ds.metadata['msr_dataset_key']}"
+        display = f"{msr_name} | {label}"
+        # A repeated source label has a qualifier in its imported file name.
+        return ds.file.name if ds.file.name.startswith(display + " [") else display
     return ds.file.name
 
 

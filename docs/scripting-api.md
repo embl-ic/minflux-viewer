@@ -4,7 +4,7 @@
 script in the Script Editor and a plugin from your own folder use the same
 object: the script imports it as `mfv`, the plugin receives it as `ctx`.
 
-**API version 1.4.** Adding a namespace, a function or a defaulted keyword is a
+**API version 1.5.** Adding a namespace, a function or a defaulted keyword is a
 minor bump; removing or renaming anything is a major one. A plugin declares
 what it was written against and the loader refuses to run it against an API
 that has moved.
@@ -708,8 +708,8 @@ paths = mfv.io.save(ds, output, fmt="npy", content="raw", filter_mode="flag")
 
 Inputs: one dataset in NPY, NPZ, MAT, JSON, delimited tables or marked application
 dataset Zarr (directory/package). Generic tables must already be interpretable
-without a mapping dialog. MSR and multi-member Zarr projects are refused; use
-explicit acquisition/channel selection through the existing viewer workflow.
+without a mapping dialog. MSR and multi-member Zarr projects are refused by this
+single-dataset function; use `mfv.io.msr.read` for explicit MSR acquisition access.
 Optional sibling processing recipes are opt-in; embedded Zarr state is intrinsic.
 An explicitly requested unreadable/invalid recipe, calibration or unrestored
 transform is an error. Enabled filters whose attributes are not materialized
@@ -777,6 +777,161 @@ fingerprinted. In-process destination locks serialize writers; other processes
 must not modify the same inputs/outputs concurrently. Publication is not a
 power-loss durability or cross-process transaction guarantee. The Process Folder
 script demonstrates background discovery, CPU processing and GUI-only reporting.
+
+## `mfv.io.msr` — acquisitions and conversion (since 1.5)
+
+This service uses the same component exporter as the MSR Reader. It creates no
+windows and never adds datasets to the running viewer. Standalone use:
+
+```python
+from minflux_viewer.api.io import msr
+
+job = msr.job()
+job.add_file(r"D:\Data\one.msr")
+job.add_folder(r"D:\Data\batch", recursive=True)
+job.include("all")
+job.output(data_format="npy", directory=r"D:\Exports", conflict="skip")
+report = job.convert()
+```
+
+`include("all")` is the default: `mfx`, `mbm`, `sequences`, `images`, `metadata`
+and `search`. Pass individual component names to narrow it. Components absent
+from a source are not invented. `output` accepts one format or a list from
+`zarr`, `mat`, `npy`, `json`, `csv`; CSV is the existing canonical table format.
+Numeric formats have native sequence JSON, marked MBM/source metadata JSON,
+search-array NPY and calibrated OME-TIFF companions. Viewer Zarr embeds its
+supported components; selecting sequences/metadata also writes standalone JSON.
+MBM-only requests use a flat numeric format; Zarr requires localization data.
+Image-only sources produce OME-TIFF without a fake localization dataset.
+
+Flat MINFLUX tables also have a standard processing sidecar named
+`<stem>_mfx_viewer_metadata.json`. One sidecar accompanies equivalent flat tables
+of every format with that stem. Keep it with the tables: it carries
+the acquisition ID/date, native acquisition record (including sequences and ROI
+metadata), and selected reference-bead measurements, names and used-bead set.
+It needs neither the source MSR nor the other native JSON companions to restore
+this context. Its `data_stem` reference is independent of the output extension.
+Different acquisitions or raw/baked processing states need different stems.
+Shared-recipe checks cover direct, scripted, overlay-group and metadata-only
+saves in their final destination, including adjacent viewer-saved MSR files.
+Adding another format in a Reader conversion accepts an existing compatible
+recipe: skip keeps it unchanged, and error/overwrite may refresh it. The report
+marks that recipe as `shared`. Existing numeric tables and other companions
+still follow the selected conflict policy; skip is not verified resume.
+Older extension-bearing sidecars remain readable as a fallback; the universal
+sidecar takes precedence. The viewer keeps its usual recipe
+confirmation; scripts explicitly opt in with `mfv.io.load(..., apply_sidecar=True)`.
+
+Numeric JSON uses standard JSON `null` for NaN and either infinity. Both JSON
+readers restore these as NaN; the sign of infinity is not retained. Finite
+numbers retain round-trip precision. Writing uses bounded chunks; large text
+exports and JSON reloads can still take substantially longer than binary formats.
+
+Keep the marked metadata JSON beside flat MBM tables when moving an export.
+Opening a `<stem>_mbm.mat/npy/json/csv` table uses `<stem>_mbm_metadata.json`
+for bead names and the recorded used-bead set, and `<stem>_metadata.json` for
+DID-linked acquisition ROIs. It does not reopen the original MSR or read the
+large localization table. A bare table remains readable with numeric bead IDs.
+Malformed or incompatible marked metadata is reported, not silently applied.
+
+The selected numeric formats apply to MINFLUX/MBM tables. The `search`
+component preserves the instrument's native arrays under `grd/search*` as
+additional `.npy` files, independently of those table formats, retaining their
+shapes and structured field types. It is not a dataset find/filter operation.
+Search-group attributes are included with `metadata`. Self-contained Zarr
+also retains supported search content internally; the `search` option controls
+the additional NPY companions.
+
+`metadata` also writes `metadata_tree.json`: one self-contained hierarchy per
+source file, containing every parsed dataset's native groups/arrays and all
+`.zattrs`, including nodes with attributes alone. Each node has `name`, `path`,
+`kind`, `zattrs` and a list of `children`; absent attributes are `null` and an
+explicitly empty `.zattrs` is `{}`. Array headers and structured-field descriptors
+are metadata, not numeric records. Images with a unique owning DID appear below
+that dataset; other image descriptors remain at file level. The complete tree
+ignores numeric dataset/field exclusions. Existing flat metadata companions remain
+available. Metadata size follows the source attributes/headers, not localization
+or pixel count; large native documents can still produce large JSON files.
+Serialization streams to the staged file, without building a second full JSON
+string. No localization chunks or image pixels are serialized into this tree.
+
+Folders use their own `recursive=False` default. Inputs are deduplicated by
+resolved source path. `plan()` discovers sources and their output directories
+without parsing them; content filenames are determined after parsing.
+`output(layout="mirror")` preserves input-folder subdirectories. Otherwise each
+source gets its own directory. Colliding output names are refused before any
+conversion writes; choose distinct destinations or a mirrored folder layout.
+Links/junctions are refused, folder scanning is bounded, and output cannot be
+inside an input folder. Empty folders return an empty result.
+
+**This is a weaker batch contract than `mfv.io.batch`.** Conflict `"skip"` means
+an output path already exists; it does not verify its content. There are no
+receipts or content-verified resume. `"error"` is the default; `"overwrite"`
+replaces supported outputs through their staged writers. Publication is per
+output/component, not one transaction for a whole source or batch. A failed or
+cancelled source may have earlier completed outputs. Source results explicitly
+report `completed` or `failed`, with an error on failure. A stopped execution
+also records the interrupted source as `stopped` and unstarted sources as
+`pending`. Every primary numeric file, Zarr store and image output is linked
+alongside the metadata companions, with its written/skipped/shared status. Known I/O/format errors
+continue by default; `continue_on_error=False` raises instead. Unexpected errors
+propagate. Native file reads/writes finish before their next checkpoint.
+
+`to_config()` returns a private, versioned configuration; `msr.from_config(config)`
+recreates it. No configuration is shared with another job or Reader. The Reader's
+Copy Python action uses this round trip. Run long conversions in the background:
+
+```python
+mfv.run.background(
+    lambda task: job.convert(progress=task.progress,
+                             check_cancelled=task.check_cancelled),
+    on_done=lambda report: mfv.ui.log(str(report)),
+    on_cancel=lambda: mfv.ui.log(str(job.report)),
+    name="Convert MSR acquisitions",
+)
+```
+
+`progress(done, total, label)` and `check_cancelled()` are optional callbacks.
+Checkpoints run between files and component phases. Stop requests retain outputs
+that already completed. The original checkpoint exception propagates, with its
+partial report attached as `exception.report`; `job.report` also returns a
+detached copy after completion, failure or cancellation. The Reader displays
+that report when stopped. Output paths expand environment variables and `~`.
+
+For inspection or detached dataset construction:
+
+```python
+with msr.read(r"D:\Data\one.msr") as acquisition:
+    print(acquisition.entries)       # key, title, DID, stack index, raw-row count
+    key = acquisition.entries[0]["key"]
+    dataset = acquisition.dataset(key)
+    sequences = acquisition.sequences(key)
+    beads = acquisition.mbm(key)
+    metadata = acquisition.metadata(key)
+    images = acquisition.images      # series descriptors; no pixels decoded
+```
+
+Use a source key or zero-based entry index. A unique dataset label is accepted;
+an ambiguous label raises. `dataset()` returns a complete detached dataset with
+native metadata and MBM naming, without GUI post-load computations. `sequences()`
+returns native documents and thread descriptions. `mbm()` returns independent
+points, naming and used-bead metadata. `metadata()` returns the original native
+node attributes. `image(raw_index)` returns a lazy source that must be closed
+separately. Acquisition closure releases the parse; already returned datasets
+remain valid. Parsing currently decodes all localization entries; this is not a
+promise of selective or header-only MINFLUX decoding.
+`acquisition.diagnostics` retains parser warnings. A source that declares a
+MINFLUX data stack which cannot be decoded is refused, rather than exposed as a
+silently incomplete acquisition.
+
+Conversion JSON metadata identifies itself with the top-level
+`"minflux_viewer_msr_export": {"schema": 1, "kind": "..."}` marker. Kinds are
+`manifest`, `file_metadata`, `source_metadata`, `metadata_tree` and `mbm_metadata`. The remaining
+fields identify source, dataset and correction provenance, with the payload in
+`content`. Explicit opens show these documents read-only; folder drops exclude
+them from localization loading. They are separate from processing recipes and
+never apply filters or transforms. Native sequence JSON retains top-level `Itr`
+and adds `minflux_viewer_source` for dataset/thread links.
 
 ## Compatibility and limits
 

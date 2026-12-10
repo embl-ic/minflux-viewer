@@ -332,6 +332,10 @@ class DatasetManager(QDialog):
 
         ds = self._state.datasets[row]
         menu = QMenu(self)
+        reader_action = QAction("View in MSR Reader", menu)
+        menu.addAction(reader_action)
+        reader_action.setEnabled(self._has_msr_source(ds))
+        menu.addSeparator()
         source_file = dataset_source_file(ds)
         locate_action = menu.addAction("Open file location")
         locate_action.setEnabled(source_file is not None)
@@ -350,7 +354,6 @@ class DatasetManager(QDialog):
         close_action = menu.addAction("Close")
         dup_action = menu.addAction("Duplicate")
 
-        menu.addSeparator()
         mbm_action = menu.addAction("View mbm info…")
         mbm_action.setEnabled(self._has_mbm(ds))
         if not mbm_action.isEnabled():
@@ -362,10 +365,14 @@ class DatasetManager(QDialog):
             sequence_action.setToolTip(
                 "This file format did not record the acquisition sequence; "
                 "open the .msr, or the sequence .json")
-        images_action = menu.addAction("View image series")
+        images_action = menu.addAction("View image series…")
         images_action.setEnabled(self._has_image_source(ds))
         if not images_action.isEnabled():
             images_action.setToolTip("No source or embedded image series is available")
+
+        for action in reversed((sequence_action, mbm_action, images_action)):
+            menu.removeAction(action)
+            menu.insertAction(menu.actions()[1], action)
 
         menu.addSeparator()
         map_action = menu.addAction("Map confocal signal…")
@@ -374,7 +381,9 @@ class DatasetManager(QDialog):
             map_action.setToolTip("Available for datasets imported from an MSR file")
 
         chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
-        if chosen is locate_action:
+        if chosen is reader_action:
+            self._view_in_msr_reader(row)
+        elif chosen is locate_action:
             self._open_file_location(source_file)
         elif chosen is reset_action:
             self._reset_row(row)
@@ -407,9 +416,9 @@ class DatasetManager(QDialog):
 
     @staticmethod
     def _has_msr_source(ds) -> bool:
-        """True when the dataset's source ``.msr`` is still on disk."""
+        """Whether provenance names an MSR/OBF source, without probing disk."""
         source_path = str(ds.metadata.get("msr_source_path", "") or "")
-        return bool(source_path) and Path(source_path).suffix.lower() == ".msr"
+        return bool(source_path) and Path(source_path).suffix.lower() in {".msr", ".obf"}
 
     @classmethod
     def _has_image_source(cls, ds) -> bool:
@@ -443,6 +452,22 @@ class DatasetManager(QDialog):
             viewer(row)
         else:
             self._state.log("View acquisition sequence: no handler is available.", "WARN")
+
+    def _view_in_msr_reader(self, row: int) -> None:
+        from minflux_viewer.ui.dialogs.msr_import_dialog import open_msr
+
+        metadata = self._state.datasets[row].metadata
+        source = Path(str(metadata.get("msr_source_path") or ""))
+        if not source.is_file():
+            QMessageBox.warning(self, "View in MSR Reader", f"Source file is unavailable:\n{source}")
+            return
+        stat = source.stat()
+        verified = (metadata.get("msr_source_size") == stat.st_size
+                    and metadata.get("msr_source_mtime_ns") == stat.st_mtime_ns)
+        focus_key = metadata.get("msr_dataset_key") if verified else None
+        if not verified:
+            self._state.log("MSR source revision is unverified; choose a dataset in the Reader.", "WARN")
+        open_msr(str(source), self._state, self._owner, focus_key=focus_key)
 
     def _reset_row(self, row: int) -> None:
         resetter = getattr(self._owner, "reset_dataset", None)

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QItemSelectionModel, Qt, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -34,6 +34,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from minflux_viewer.msr.entry_identity import (
+    dataset_items,
+    dataset_title,
+    entry_key,
+    entry_label,
+    entry_title,
+)
 from minflux_viewer.msr.session import (
     _StateLogAdapter as _StateLogAdapter,
 )
@@ -178,6 +185,7 @@ from minflux_viewer.plugins.msr_reader.viewer_open_signals import (
 #: Windows refuses these stems whatever the extension.
 #: What to do when an export target already exists.
 from minflux_viewer.ui.common.background_tasks import BackgroundTaskCancelled
+from minflux_viewer.ui.common.qt_lifecycle import gui_action
 
 #: How long after the reader closes its windows are restacked. Zero would
 #: race the window manager's own post-close activation, which is the thing the
@@ -258,6 +266,7 @@ class MsrReaderDialog(QWidget):
         self._plot_windows: list[PlotWindow] = []
         self._active_plot_window: PlotWindow | None = None
         self._child_dialogs: list[QDialog] = []
+        self._preview_task = None
 
         settings = self._load_settings(tempfile.gettempdir())
         self._build_ui(settings)
@@ -326,16 +335,6 @@ class MsrReaderDialog(QWidget):
         return defaults
 
     def _save_settings(self):
-        def clean_selection(selection):
-            out = {}
-            for key, value in (selection or {}).items():
-                out[key] = {
-                    "checked": bool(value.get("checked", True)),
-                    "mfx": None if value.get("mfx") is None else sorted(value.get("mfx") or []),
-                    "mbm": None if value.get("mbm") is None else sorted(value.get("mbm") or []),
-                }
-            return out
-
         input_path = self.input_path_edit.text().strip()
         last_input_dir = input_path
         if input_path and Path(input_path).is_file():
@@ -359,12 +358,9 @@ class MsrReaderDialog(QWidget):
                 "csv": bool(self.fmt_csv.isChecked()),
                 "zarr": bool(self.fmt_zarr.isChecked()),
             },
-            "field_selection": clean_selection(self.field_selection),
-            # None (= all images) must survive a round trip; an empty list means
-            # "none selected", which is a different instruction.
-            "image_field_selection": (
-                None if self.image_field_selection is None
-                else sorted(int(i) for i in self.image_field_selection)),
+            "field_selection": {},
+            # Content selections address one source and are never global preferences.
+            "image_field_selection": None if self.image_field_selection is None else [],
             "alignment_save": dict(self._alignment_save_options or {}),
         }
         try:
@@ -409,6 +405,9 @@ class MsrReaderDialog(QWidget):
         )
 
         self._save_settings()
+        if self._preview_task is not None:
+            retire_background_tasks([self._preview_task], signal_names=("done", "failed", "stage", "cancelled", "finished"))
+            self._preview_task = None
         if self._worker is not None:
             retire_qthreads(
                 [self._worker], signal_names=("progress", "succeeded", "failed")
@@ -497,11 +496,12 @@ class MsrReaderDialog(QWidget):
         self._parse_button.clicked.connect(self.on_select_view_file)
         action_row.addWidget(self._parse_button)
         action_row.addWidget(QLabel("Preview"))
-        self.preview_all_rows_check = QCheckBox("all rows")
+        self.preview_all_rows_check = QCheckBox("Maximum QC preview")
+        self.preview_all_rows_check.setToolTip("Inspect up to 2,000 rows. Preview does not load every nested field or row; use Open/Export for complete data.")
         self.preview_all_rows_check.setChecked(bool(settings.get("preview_all_rows", False)))
         action_row.addWidget(self.preview_all_rows_check)
         self.preview_rows_spin = QSpinBox()
-        self.preview_rows_spin.setRange(1, 1_000_000)
+        self.preview_rows_spin.setRange(1, 2_000)
         self.preview_rows_spin.setValue(int(settings.get("preview_rows", 100) or 100))
         action_row.addWidget(self.preview_rows_spin)
         self.preview_all_rows_check.toggled.connect(self._on_preview_all_rows_toggled)
@@ -516,14 +516,15 @@ class MsrReaderDialog(QWidget):
 
         tree_group = QGroupBox("Parsed content")
         tree_layout = QVBoxLayout(tree_group)
-        self.tree = QTreeWidget()
+        self.tree = self._make_parsed_tree()
         self.tree.setColumnCount(4)
         self.tree.setHeaderLabels(["Path / Info", "Kind", "Shape", "DType"])
         self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideLeft)
+        for column, width in enumerate((370, 100, 125, 180)):
+            self.tree.setColumnWidth(column, width)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         tree_layout.addWidget(self.tree)
@@ -629,10 +630,8 @@ class MsrReaderDialog(QWidget):
             checkbox.toggled.connect(self._update_export_estimate_label)
 
         self.logbox = None
-        self.field_selection = settings.get("field_selection") or {}
-        stored_images = settings.get("image_field_selection", [])
-        self.image_field_selection = (
-            None if stored_images is None else {int(i) for i in stored_images})
+        self.field_selection = {}
+        self.image_field_selection = None if settings.get("image_field_selection", []) is None else set()
         self._alignment_save_options = settings.get("alignment_save") or {}
 
         # Batch progress: hidden until a run starts, so the dialog looks the
@@ -738,6 +737,9 @@ class MsrReaderDialog(QWidget):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _make_parsed_tree(self):
+        return QTreeWidget()
+
     def _item_id(self, item) -> int:
         return id(item)
 
@@ -793,6 +795,9 @@ class MsrReaderDialog(QWidget):
         """Clear the tree + parsed data before a new parse."""
         self.tree.clear()
         self.parsed = {}
+        self.field_selection = {}
+        self.image_field_selection = None if self.image_field_selection is None else set()
+        self._bead_unchecked_gris = None
         self._mfx_map = {}
         self._mbm_map = {}
         self._mbm_meta_map = {}
@@ -914,24 +919,24 @@ class MsrReaderDialog(QWidget):
         ``mbm_map`` / ``mbm_meta_map`` (built by the parser from that file alone)
         become the dialog's own copy, so it is independent of the shared global
         ``msr.state`` (which only ever reflects the most-recently-parsed file)."""
+        if result is not self.parsed:
+            self.field_selection = {}
+            self.image_field_selection = None if self.image_field_selection is None else set()
+            self._bead_unchecked_gris = None
         self.parsed = result or {}
-        self._mfx_map = dict(self.parsed.get("mfx_map") or {})
-        self._mbm_map = dict(self.parsed.get("mbm_map") or {})
-        self._mbm_meta_map = dict(self.parsed.get("mbm_meta_map") or {})
+        session = state_namespace_for(self.parsed)
+        self._mfx_map = session.mfx_map
+        self._mbm_map = session.mbm_map
+        self._mbm_meta_map = session.mbm_meta_map
 
     def _msr_state(self):
         """A per-instance stand-in for the module-global ``msr.state`` — exposes
         ``mfx_map`` / ``mbm_map`` / ``mbm_meta_map`` plus ``mfx`` / ``mbm`` (the
         first array) over THIS dialog's parsed data. Data methods use this instead
         of ``from ...msr import state`` so multiple reader dialogs stay independent."""
-        from types import SimpleNamespace
-        return SimpleNamespace(
-            mfx_map=self._mfx_map,
-            mbm_map=self._mbm_map,
-            mbm_meta_map=self._mbm_meta_map,
-            mfx=next(iter(self._mfx_map.values()), None),
-            mbm=next(iter(self._mbm_map.values()), None),
-        )
+        return state_namespace_for({**self.parsed, "mfx_map": self._mfx_map,
+                                    "mbm_map": self._mbm_map,
+                                    "mbm_meta_map": self._mbm_meta_map})
 
     # The dialog-facing names delegate to the module-level implementations that
     # the batch worker also uses, so there is one export path, not two.
@@ -953,13 +958,13 @@ class MsrReaderDialog(QWidget):
         if self._mfx_map:
             self.log(f"[parsed] mfx datasets: {len(self._mfx_map)}")
             for key, arr in self._mfx_map.items():
-                self.log(f"          - {key}: shape={arr.shape}, dtype={arr.dtype}")
+                self.log(f"          - {dataset_title(self.parsed, key)}: shape={arr.shape}, dtype={arr.dtype}")
         else:
             self.log("[parsed] mfx is empty")
         if self._mbm_map:
             self.log(f"[parsed] mbm datasets: {len(self._mbm_map)}")
             for key, arr in self._mbm_map.items():
-                self.log(f"          - {key}: shape={arr.shape}, dtype={arr.dtype}")
+                self.log(f"          - {dataset_title(self.parsed, key)}: shape={arr.shape}, dtype={arr.dtype}")
         else:
             self.log("[parsed] mbm is empty")
         self._start_export_estimate()
@@ -980,10 +985,10 @@ class MsrReaderDialog(QWidget):
 
         if result.get("mode") == "modern":
             for ds_index, ds in enumerate(result.get("datasets", []), start=1):
-                ds_item = QTreeWidgetItem([str(ds.get("display_name") or ds.get("did")), "dataset", "", str(ds.get("did", ""))])
+                ds_item = QTreeWidgetItem([entry_title(result, entry_key(result, ds), ds), "dataset", "", str(ds.get("did", ""))])
                 self._set_item_tooltip(ds_item, f"{self._ordinal(ds_index)} dataset from MINFLUX measurement.")
                 root_item.addChild(ds_item)
-                self.datasetnode_info[self._item_id(ds_item)] = {"did": ds.get("did"), "zroot": ds.get("zroot")}
+                self.datasetnode_info[self._item_id(ds_item)] = {"did": ds.get("did"), "zroot": ds.get("zroot"), "key": entry_key(result, ds)}
                 self.fullpath_by_item[self._item_id(ds_item)] = ""
                 self.nodeinfo[self._item_id(ds_item)] = {"type": "dataset", "description": ds_item.toolTip(0), "zroot": ds.get("zroot"), "path": ""}
 
@@ -1048,7 +1053,11 @@ class MsrReaderDialog(QWidget):
                     "data": meta,
                     "xml": result.get("metadata_xml"),
                 }
-                _populate_metadata_items(meta_item, _json_compact(meta))
+                from .preview_data import metadata_sample
+                sampled, limited = metadata_sample(meta)
+                _populate_metadata_items(meta_item, _json_compact(sampled))
+                if limited:
+                    meta_item.setToolTip(0, "Abbreviated metadata preview. Metadata… → Copy JSON retains all values.")
             else:
                 meta_item.addChild(QTreeWidgetItem(["(metadata unavailable)", "", "", ""]))
 
@@ -1065,8 +1074,6 @@ class MsrReaderDialog(QWidget):
         # default instead of being expanded along with the dataset nodes.
         if result.get("mode") == "modern":
             self._add_image_series_nodes(root_item, result)
-        for column in range(self.tree.columnCount()):
-            self.tree.resizeColumnToContents(column)
 
     def _add_image_series_nodes(self, root_item, result: dict) -> None:
         """Show the file's OBF image series in the parsed-contents tree.
@@ -1286,7 +1293,7 @@ class MsrReaderDialog(QWidget):
         return "line" if arr.ndim == 1 else "scatter"
 
     def _show_plot_window(self, data, title: str, label: str, mode: str | None = None) -> PlotWindow:
-        win = PlotWindow(data, title=title, parent=self, label=label, mode=mode)
+        win = PlotWindow(data, title=title, parent=self, label=label, mode=mode, rows_are_points=True)
         self._plot_windows.append(win)
         self._active_plot_window = win
         win.show()
@@ -1328,8 +1335,10 @@ class MsrReaderDialog(QWidget):
         if not item.isSelected():
             self.tree.clearSelection()
             item.setSelected(True)
-        self.tree.setCurrentItem(item)
+        self.tree.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
         menu = QMenu(self)
+        extra_actions = (self._context_view_actions(menu, item)
+                         if hasattr(self, "_context_view_actions") else {})
         selected_arrays = self._selected_array_items()
         can_export = bool(selected_arrays)
         image_series = [self.nodeinfo.get(self._item_id(it), {}) for it in self._selected_items()]
@@ -1345,15 +1354,21 @@ class MsrReaderDialog(QWidget):
         export_csv = menu.addAction("Export to CSV…")
         export_npy = menu.addAction("Export to NumPy (.npy)…")
         export_json = menu.addAction("Export to JSON…")
+        export_mat = menu.addAction("Export to MATLAB (.mat)…")
         show_meta = menu.addAction("Show metadata")
         plot.setEnabled(can_export)
         export_csv.setEnabled(can_export)
         export_npy.setEnabled(can_export)
         export_json.setEnabled(can_export)
+        export_mat.setEnabled(can_export)
         show_meta.setEnabled(any(self._can_show_metadata(selected) for selected in self._selected_items()))
+        if hasattr(self, "_root_management_actions"):
+            extra_actions.update(self._root_management_actions(menu, item))
 
         action = menu.exec(self.tree.viewport().mapToGlobal(pos))
-        if open_image is not None and action == open_image:
+        if action in extra_actions:
+            extra_actions[action]()
+        elif open_image is not None and action == open_image:
             self._ctx_open_as_image([info["index"] for info in image_series])
         elif action == preview:
             self._ctx_preview()
@@ -1365,6 +1380,8 @@ class MsrReaderDialog(QWidget):
             self._ctx_export("npy")
         elif action == export_json:
             self._ctx_export("json")
+        elif action == export_mat:
+            self._ctx_export("mat")
         elif action == show_meta:
             self._ctx_show_metadata()
 
@@ -1417,9 +1434,17 @@ class MsrReaderDialog(QWidget):
         from ...core.tiff_source import MetadataDocument
         from ...msr.io import read_zarr_attrs
 
+        def node_path(item):
+            parts = []
+            while item is not None:
+                parts.append(item.text(0))
+                item = item.parent()
+            return " > ".join(reversed(parts))
+
+        selected = self._selected_items()
         shown = 0
         legacy_shown = False
-        for item in self._selected_items():
+        for item in selected:
             info = self.nodeinfo.get(self._item_id(item), {})
             if info.get("type") in _IMAGE_NODE_TYPES:
                 try:
@@ -1430,7 +1455,7 @@ class MsrReaderDialog(QWidget):
                     )
                     try:
                         documents = source.metadata.documents
-                        title = source.metadata.image_name or item.text(0)
+                        title = node_path(item)
                     finally:
                         source.close()
                     self._show_child_dialog(
@@ -1443,7 +1468,7 @@ class MsrReaderDialog(QWidget):
             legacy_meta = self._legacy_metadata_of(item)
             if legacy_meta is not None:
                 if not legacy_shown:
-                    name = Path(self.parsed.get("msr", "")).name or "legacy file"
+                    name = node_path(item)
                     xml = self._legacy_metadata_xml_of(item)
                     if xml:
                         dialog = MetadataViewDialog(
@@ -1467,10 +1492,12 @@ class MsrReaderDialog(QWidget):
                 continue
             if not attrs:
                 continue
-            self._show_child_dialog(JsonViewDialog(f"Metadata: {path or '<dataset root>'}", attrs, self))
+            self._show_child_dialog(JsonViewDialog(f"Metadata: {node_path(item)}", attrs, self))
             shown += 1
         if shown == 0:
-            QMessageBox.information(self, "Metadata", "No Zarr metadata is available for the selected node(s).")
+            paths = "\n".join(node_path(item) for item in selected) or "(no node selected)"
+            QMessageBox.information(self, "Metadata", "No Zarr attribute metadata (.zattrs) is available "
+                                    f"for the selected node(s):\n\n{paths}")
 
     def _ctx_open_as_image(self, raw_indices):
         """Open the selected OBF series (by raw stack index) in the standalone
@@ -1492,56 +1519,221 @@ class MsrReaderDialog(QWidget):
         image_series = self._selected_image_series_indices()
         if image_series:
             self._open_obf_series_group(image_series)
-        shown = 0
-        for item in self._selected_array_items():
-            path, arr, err = self._resolve_context_array(item)
-            if err:
-                self.log(f"[preview] {err}")
-                continue
-            label = self._plot_label_for_path(item, path)
-            self._show_child_dialog(ArrayPreviewDialog(f"Preview: {label}", arr, self._preview_rows_limit(), self))
-            shown += 1
-        if shown == 0 and not image_series:
+        if self._selected_array_items():
+            self._request_array_inspection(False)
+        elif not image_series:
             QMessageBox.information(self, "Preview", "Choose one or more field or array nodes.")
 
     def _ctx_plot(self):
-        entries = []
-        for item in self._selected_array_items():
-            path, arr, err = self._resolve_context_array(item)
-            if err:
-                self.log(f"[plot] {err}")
+        self._request_array_inspection(True)
+
+    def _inspection_note(self, text):
+        self.log(text)
+        if hasattr(self, "_status"):
+            self._status.setText(text)
+
+    def _set_inspection_busy(self, busy):
+        widgets = [getattr(self, name, None) for name in ("tree", "sources_tree", "tasks")]
+        widgets += [button for button in self.findChildren(QPushButton)
+                    if button is not getattr(self, "_cancel_batch_btn", None) and button.text().lower() != "close"]
+        for widget in widgets:
+            if widget is None:
                 continue
-            data = np.asarray(self._preview_limited_array(arr))
-            if data.size == 0:
-                self.log(f"[plot] skip empty selection: {path}")
-                continue
-            if not _is_numeric_dtype(data.dtype):
-                self.log(f"[plot] skip non-numeric selection: {path}")
-                continue
-            entries.append((item, path, data, self._plot_label_for_path(item, path)))
-        if not entries:
-            QMessageBox.information(self, "Plot", "Choose one or more numeric field or array nodes.")
+            if busy:
+                widget.setProperty("_qc_was_enabled", not widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled))
+                widget.setEnabled(False)
+            else:
+                previous = widget.property("_qc_was_enabled")
+                if previous is not None:
+                    widget.setEnabled(bool(previous))
+        for dialog in self._child_dialogs:
+            dialog.setEnabled(not busy)
+        if hasattr(self, "_progress_row"):
+            self._progress_row.setVisible(busy)
+
+    @gui_action("Prepare QC preview")
+    def _inspection_entries(self):
+        return dataset_items(self.parsed)
+
+    def _request_array_inspection(self, plot):
+        from minflux_viewer.ui.common.background_tasks import BackgroundTask, shared_thread_pool
+
+        from .preview_data import MAX_BYTES, MAX_ROWS, MAX_SELECTIONS, prepare_array
+
+        if self._preview_task is not None or self._viewer_open_task is not None or getattr(self, "_conversion_task", None) is not None:
+            self._inspection_note("An inspection/open operation is already running.")
             return
-        if self.plot_new_window_check.isChecked() or len(entries) == 1:
-            for _item, path, data, label in entries:
-                self._plot_data(data, f"Plot: {label}", label, self._default_plot_mode(path, data))
+        items = self._selected_array_items()
+        if not items or len(items) > MAX_SELECTIONS:
+            self._inspection_note(f"Select one to {MAX_SELECTIONS} arrays/fields for QC; parent nodes do not expand into all descendants.")
             return
-        groups: dict[str, list[tuple[Any, str, np.ndarray, str]]] = {}
+        requests = []
+        source_snapshots = {}
+        parsed_snapshot = self.parsed
+        selected_snapshot = {self._item_id(item) for item in items}
+        for item in items:
+            dataset = self._dataset_item_of(item)
+            if dataset is None:
+                continue
+            store, _did = self._zroot_for_dataset_item(dataset)
+            path = self.fullpath_by_item.get(self._item_id(item))
+            if not path:
+                continue
+            source_path = self._root_path(item) if hasattr(self, "_root_path") else self.parsed.get("msr")
+            source_parsed = getattr(self, "_parsed_sources", {}).get(source_path, self.parsed)
+            source_snapshots[source_path] = (source_parsed, source_parsed.get("source_revision"))
+            cached, cached_path = None, None
+            for _key, entry in self._inspection_entries():
+                if entry.get("zroot") is store:
+                    for prefix, component in (("mfx", "_mfx"), ("grd/mbm/points", "_mbm")):
+                        if path == prefix or path.startswith(prefix + "/"):
+                            cached, cached_path = entry.get(component), prefix
+                            break
+                    break
+            requests.append(dict(store=store, path=path, cached=cached, cached_path=cached_path,
+                                 label=self._plot_label_for_path(item, path)))
+        rows = min(MAX_ROWS, self._preview_rows_limit() or MAX_ROWS)
+        combo = getattr(self, "_array_iteration", None)
+        iteration = combo.currentData() if combo is not None else None
+        if iteration == "specific":
+            iteration = self._array_iteration_id.value()
+        valid_only = self._array_valid_only.isChecked() if combo is not None else True
+        generation = getattr(self, "_array_inspection_generation", 0)
+        def context_matches():
+            if self.parsed is not parsed_snapshot:
+                return False
+            if {self._item_id(item) for item in self._selected_array_items()} != selected_snapshot:
+                return False
+            for source_path, (source_parsed, revision) in source_snapshots.items():
+                if getattr(self, "_parsed_sources", {}).get(source_path, source_parsed) is not source_parsed:
+                    return False
+                if source_path and revision is not None:
+                    try:
+                        stat = Path(source_path).stat()
+                    except OSError:
+                        return False
+                    if list(revision) != [stat.st_size, stat.st_mtime_ns]:
+                        return False
+            return True
+        if not context_matches():
+            self._inspection_note("QC source changed; reload it before requesting a preview.")
+            return
+        def work(report):
+            results = []
+            for request in requests:
+                report(f"Preparing QC: {request['path']}")
+                try:
+                    prepared = prepare_array(request["store"], request["path"], cached=request["cached"],
+                                             cached_path=request["cached_path"], rows=rows, plot=plot,
+                                             check_cancelled=lambda: report("Reading QC region"),
+                                             iteration=iteration, valid_only=valid_only)
+                    label = request["label"]
+                    if "iteration_ids" in prepared:
+                        selection = f"actual iteration {iteration}" if prepared.get("iteration_applied", True) else "per-record field"
+                        label += f" [{selection}; {'valid' if valid_only and iteration != 'raw' else 'all rows'}]"
+                    results.append({**prepared, "path": request["path"], "label": label})
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    results.append({"path": request["path"], "error": str(exc)})
+            return plot, results
+        task = BackgroundTask(work, description="Prepare MSR QC preview", category="msr-preview",
+                              estimated_bytes=MAX_BYTES * max(1, len(requests)))
+        def deliver(result):
+            from minflux_viewer.ui.common.qt_lifecycle import qobject_alive
+            if not qobject_alive(self) or self._preview_task is not task:
+                return
+            if generation != getattr(self, "_array_inspection_generation", 0) or not context_matches():
+                self._inspection_note("QC source or choices changed; result discarded. Request the preview again.")
+                return
+            self._deliver_array_inspection(result)
+        task.signals.done.connect(deliver)
+        task.signals.stage.connect(self._inspection_note)
+        task.signals.failed.connect(self._inspection_note)
+        task.signals.cancelled.connect(lambda: self._inspection_note("QC preview stopped."))
+        task.signals.finished.connect(self._array_inspection_finished)
+        self._preview_task = task
+        self._set_inspection_busy(True)
+        shared_thread_pool("msr-work").start(task)
+
+    @gui_action("Show QC preview")
+    def _deliver_array_inspection(self, result):
+        plot, entries = result
+        combo = getattr(self, "_array_iteration", None)
+        if combo is not None:
+            ids = sorted({value for entry in entries for value in entry.get("iteration_ids", [])})
+            current = combo.currentData()
+            combo.blockSignals(True)
+            while combo.count() > 4:
+                combo.removeItem(4)
+            for value in ids[:256]:
+                combo.addItem(f"Actual ID {value}", value)
+            if isinstance(current, int) and current not in ids[:256]:
+                combo.addItem(f"Actual ID {current} (absent from sample)", current)
+            index = combo.findData(current)
+            combo.setCurrentIndex(max(0, index))
+            combo.blockSignals(False)
+        plots = []
         for entry in entries:
-            _item, path, _data, _label = entry
-            groups.setdefault(path, []).append(entry)
-        for path, group in groups.items():
-            win = None
-            for _item, _path, data, label in group:
-                if win is None:
-                    win = self._show_plot_window(data, f"Plot: {path}", label, self._default_plot_mode(path, data))
+            if "error" in entry:
+                self._inspection_note(f"{entry['path']}: {entry['error']}")
+                continue
+            self._inspection_note(f"{entry['path']}: {entry['note']}")
+            if plot:
+                plots.append(entry)
+            else:
+                self._show_child_dialog(ArrayPreviewDialog(f"Preview: {entry['label']}", entry["data"],
+                                                           len(entry["data"]) if entry["data"].ndim else 1, self,
+                                                           preview_note=entry["note"]))
+        groups = {}
+        for entry in plots:
+            path, label, data = entry["path"], entry["label"], entry["data"]
+            mode = self._default_plot_mode(path, data)
+            if self.plot_new_window_check.isChecked() or len(plots) == 1:
+                self._plot_data(data, f"QC plot: {label}", label, mode)
+            elif path not in groups:
+                groups[path] = self._show_plot_window(data, f"QC plot: {path}", label, mode)
+            else:
+                win = groups[path]
+                compatible, reason = win.can_overlay(data)
+                if compatible:
+                    win.add_data(data, label)
                 else:
-                    can_overlay, reason = win.can_overlay(data)
-                    if can_overlay:
-                        win.add_data(data, label, redraw=True)
-                    else:
-                        self.log(f"[warn] plot range for '{label}' does not fit grouped plot ({reason}); opening a new plot window.")
-                        self._show_plot_window(data, f"Plot: {label}", label, self._default_plot_mode(path, data))
+                    self._inspection_note(f"{label}: {reason}; opening a separate QC plot.")
+                    self._show_plot_window(data, f"QC plot: {label}", label, mode)
+
+    def _array_inspection_finished(self):
+        from minflux_viewer.ui.common.background_tasks import retire_background_tasks
+        task, self._preview_task = self._preview_task, None
+        if task is not None:
+            retire_background_tasks([task], signal_names=("done", "failed", "stage", "cancelled", "finished"))
+        self._set_inspection_busy(False)
+
+    def _start_inspection_task(self, work, done, description, *, estimated_bytes=0, quiet=False, failed=None):
+        from minflux_viewer.ui.common.background_tasks import BackgroundTask, shared_thread_pool
+        if self._preview_task is not None or self._viewer_open_task is not None:
+            self._inspection_note("An inspection/open operation is already running.")
+            return
+        task = BackgroundTask(work, description=description, category="msr-preview", estimated_bytes=estimated_bytes)
+        results = []
+        task.signals.done.connect(results.append)
+        task.signals.failed.connect(failed or self._inspection_note)
+        if not quiet:
+            task.signals.stage.connect(self._inspection_note)
+        task.signals.cancelled.connect(lambda: self._inspection_note("QC preview stopped."))
+        def finish():
+            from minflux_viewer.ui.common.qt_lifecycle import qobject_alive
+            if not qobject_alive(self) or self._preview_task is not task:
+                return
+            self._array_inspection_finished()
+            if results:
+                self._deliver_inspection_result(done, results.pop())
+        task.signals.finished.connect(finish)
+        self._preview_task = task
+        self._set_inspection_busy(True)
+        shared_thread_pool("msr-work").start(task)
+
+    @gui_action("Show QC inspection")
+    def _deliver_inspection_result(self, callback, result):
+        callback(result)
 
     def _ctx_export(self, fmt: str):
         items = self._selected_array_items()
@@ -1551,7 +1743,7 @@ class MsrReaderDialog(QWidget):
         if len(items) == 1:
             item = items[0]
             path = self.fullpath_by_item.get(self._item_id(item), item.text(0))
-            filters = {"csv": "CSV (*.csv);;All files (*.*)", "npy": "NumPy (*.npy);;All files (*.*)", "json": "JSON (*.json);;All files (*.*)"}
+            filters = {"csv": "CSV (*.csv);;All files (*.*)", "npy": "NumPy (*.npy);;All files (*.*)", "json": "JSON (*.json);;All files (*.*)", "mat": "MATLAB (*.mat);;All files (*.*)"}
             out, _ = QFileDialog.getSaveFileName(self, f"Export to {fmt.upper()}", f"{self._safe_export_stem(item, path)}.{fmt}", filters[fmt])
             if not out:
                 return
@@ -1561,9 +1753,11 @@ class MsrReaderDialog(QWidget):
             if not folder:
                 return
             targets = []
+            used: set[str] = set()
             for item in items:
                 path = self.fullpath_by_item.get(self._item_id(item), item.text(0))
-                targets.append((item, str(Path(folder) / f"{self._safe_export_stem(item, path)}.{fmt}")))
+                stem = self._unique_export_stem(self._safe_export_stem(item, path), used)
+                targets.append((item, str(Path(folder) / f"{stem}.{fmt}")))
         for item, out in targets:
             path, data, err = self._resolve_context_array(item)
             if err:
@@ -1574,6 +1768,9 @@ class MsrReaderDialog(QWidget):
                     np.savetxt(out, self._to_2d(data), delimiter=",")
                 elif fmt == "npy":
                     np.save(out, data, allow_pickle=False)
+                elif fmt == "mat":
+                    from scipy.io import savemat
+                    savemat(out, {"data": data}, appendmat=False, do_compression=True)
                 else:
                     self._save_array_json(out, data)
                 self.log(f"[export] wrote {out}")
@@ -1618,12 +1815,12 @@ class MsrReaderDialog(QWidget):
         datasets = []
         if self.parsed.get("mode") == "modern":
             for ds in self.parsed.get("datasets") or []:
-                key = ds.get("display_name") or ds.get("did") or "dataset"
+                key = entry_key(self.parsed, ds)
                 mfx_arr = MFSTATE.mfx_map.get(key)
                 mbm_arr = MFSTATE.mbm_map.get(key)
                 datasets.append({
                     "key": key,
-                    "name": key,
+                    "name": entry_title(self.parsed, key, ds),
                     "mfx_fields": list(getattr(getattr(mfx_arr, "dtype", None), "names", []) or []),
                     "mbm_fields": list(getattr(getattr(mbm_arr, "dtype", None), "names", []) or []),
                 })
@@ -1642,10 +1839,10 @@ class MsrReaderDialog(QWidget):
     def _selected_export_components(self) -> list[tuple[str, np.ndarray]]:
         """Current field selection as the structured arrays writers will see."""
         mfstate = self._msr_state()
+        entries: list[tuple[str, dict | None]]
         if self.parsed.get("mode") == "modern":
             entries = [
-                ((entry.get("display_name") or entry.get("did") or "dataset"), entry)
-                for entry in (self.parsed.get("datasets") or [])
+                (key, entry) for key, entry in dataset_items(self.parsed)
             ]
         else:
             keys = mfstate.mfx_map.keys() | mfstate.mbm_map.keys()
@@ -1825,7 +2022,7 @@ class MsrReaderDialog(QWidget):
         wanted = {int(i) for i in selected}
         names = {entry["name"] for entry in self._gather_image_series_for_dialog()
                  if int(entry.get("raw_index", -1)) in wanted}
-        return names or None
+        return names
 
     def _image_filter_summary(self, image_names: set[str] | None) -> str:
         """One-word/one-list description of the image selection, for the Log."""
@@ -1839,16 +2036,17 @@ class MsrReaderDialog(QWidget):
                                    names=image_names,
                                    indices=self.image_field_selection)
 
-    def _gather_image_series_for_dialog(self) -> list[dict]:
+    def _gather_image_series_for_dialog(self, *, parsed=None, raise_errors=False) -> list[dict]:
         """The viewable OBF image series of the parsed .msr (both legacy and modern
         files may carry confocal images), for the Fields dialog + Open-in-viewer.
 
         The parse lists them while it has the file open; the file's headers
         are read again only when that list is missing (its scan failed)."""
-        cached = self.parsed.get("image_series")
+        parsed = self.parsed if parsed is None else parsed
+        cached = parsed.get("image_series")
         if cached is not None:
             return [dict(entry) for entry in cached]
-        msr_path = self.parsed.get("msr")
+        msr_path = parsed.get("msr")
         if not msr_path:
             return []
         try:
@@ -1856,9 +2054,11 @@ class MsrReaderDialog(QWidget):
             return list_obf_image_series(msr_path)
         except Exception as exc:
             self.log(f"[image] could not list image series: {exc}")
+            if raise_errors:
+                raise OSError(f"Could not list image series in '{msr_path}': {exc}") from exc
             return []
 
-    def _open_obf_series_group(self, raw_indices) -> bool:
+    def _open_obf_series_group(self, raw_indices, *, parsed=None, raise_errors=False) -> bool:
         """Open one file-backed image viewer for the selected OBF series.
 
         ``ObfImageSource`` exposes every viewable stack through its Series
@@ -1866,7 +2066,7 @@ class MsrReaderDialog(QWidget):
         first selected stack becomes the current series; the rest remain
         available in that same dropdown.
         """
-        msr_path = self.parsed.get("msr")
+        msr_path = (self.parsed if parsed is None else parsed).get("msr")
         if not msr_path:
             return False
         requested = []
@@ -1881,20 +2081,26 @@ class MsrReaderDialog(QWidget):
             return False
 
         source = None
+        failures = []
         for raw in requested:
             try:
                 from ...core.obf_image_source import ObfImageSource
                 source = ObfImageSource(msr_path, raw_stack_index=raw)
                 break
             except Exception as exc:
+                failures.append(f"stack {raw}: {exc}")
                 self.log(f"[image] stack {raw}: {exc}")
         if source is None:
+            if raise_errors:
+                raise OSError(f"Could not read image series in '{msr_path}': " + "; ".join(failures))
             return False
         try:
             from minflux_viewer.ui.tools.tiff_viewer_window import TiffViewerWindow
         except Exception as exc:
             source.close()
             self.log(f"[image] {exc}")
+            if raise_errors:
+                raise OSError(f"Could not open image viewer: {exc}") from exc
             return False
         owner = self._owner
         key = f"{Path(msr_path).resolve()}#obf-images"
@@ -2087,8 +2293,7 @@ class MsrReaderDialog(QWidget):
 
     def _viewer_import_plan(self) -> dict[str, set[str] | None]:
         """Return dataset -> selected mfx fields, or None for all fields."""
-        datasets_info = self.parsed.get("datasets", [])
-        all_keys = [(ds.get("display_name") or ds.get("did") or "dataset") for ds in datasets_info]
+        all_keys = [key for key, _entry in dataset_items(self.parsed)]
         selected = self._selected_items()
         plan: dict[str, set[str] | None] = {}
         used_tree_selection = False
@@ -2096,7 +2301,8 @@ class MsrReaderDialog(QWidget):
             ds_item = self._dataset_item_of(item)
             if ds_item is None:
                 continue
-            key = ds_item.text(0)
+            key = (self.datasetnode_info.get(self._item_id(ds_item), {}).get("key")
+                   or ds_item.text(0))
             path = self.fullpath_by_item.get(self._item_id(item), "")
             if item.text(1) == "dataset":
                 plan[key] = None
@@ -2172,7 +2378,7 @@ class MsrReaderDialog(QWidget):
         msr_path = Path(self.parsed.get("msr", ""))
         selected_info = []
         for ds in self.parsed.get("datasets", []) or []:
-            key = ds.get("display_name") or ds.get("did") or "dataset"
+            key = entry_key(self.parsed, ds)
             if key in selected:
                 selected_info.append({"dataset_key": key, "did": ds.get("did", "")})
         if msr_path.is_file():
@@ -2211,6 +2417,7 @@ class MsrReaderDialog(QWidget):
             self,
             confocal_candidates=confocal_candidates,
             reserved_names=reserved_names,
+            labels={key: entry_title(self.parsed, key, entry) for key, entry in dataset_items(self.parsed)},
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             self.log("[viewer align] cancelled; open aborted")
@@ -2223,7 +2430,7 @@ class MsrReaderDialog(QWidget):
             return _OPEN_INDIVIDUAL
         mode = dlg.alignment_mode()
         ref_name = dlg.reference_dataset()
-        self.log(f"[viewer align] selected mode: {mode}; reference: {ref_name}")
+        self.log(f"[viewer align] selected mode: {mode}; reference: {dataset_title(self.parsed, ref_name)}")
         return mode, ref_name
 
     def _viewer_mbm_alignment_available(self, selected: list[str]) -> tuple[bool, str]:
@@ -2422,12 +2629,18 @@ class MsrReaderDialog(QWidget):
     def _on_show_beads_drift(self):
         MFSTATE = self._msr_state()
         from .beads_drift import gather_msr_bead_drift
-        from .beads_drift_dialog import BeadsDriftDialog
 
         datasets = (self.parsed or {}).get("datasets") or []
-        bead_data = gather_msr_bead_drift(
-            datasets, getattr(MFSTATE, "mbm_map", {}),
-            meta_map=getattr(MFSTATE, "mbm_meta_map", {}))
+        points_map = getattr(MFSTATE, "mbm_map", {})
+        meta_map = getattr(MFSTATE, "mbm_meta_map", {})
+        def work(report):
+            report("Preparing bead drift preview")
+            return gather_msr_bead_drift(datasets, points_map, meta_map=meta_map)
+        self._start_inspection_task(work, self._show_bead_drift_preview, "Prepare bead drift preview")
+
+    @gui_action("Show bead drift preview")
+    def _show_bead_drift_preview(self, bead_data):
+        from .beads_drift_dialog import BeadsDriftDialog
         if not bead_data:
             QMessageBox.information(
                 self, "Show beads drift",
@@ -2435,7 +2648,8 @@ class MsrReaderDialog(QWidget):
                 "Parse a modern multi-channel .msr that contains 'grd/mbm/points'.")
             return
         dlg = BeadsDriftDialog(bead_data, unchecked_gris=self._bead_unchecked_gris, parent=self,
-                               drift_correction=self._run_bead_drift_correction,
+                               drift_correction=lambda gris: self._run_bead_drift_correction(
+                                   gris, keys={entry["key"] for entry in bead_data}),
                                prefs=getattr(self._state, "prefs", None))
         dlg.accepted.connect(lambda d=dlg, data=bead_data: self._apply_beads_drift_selection(d, data))
         self._show_child_dialog(dlg)
@@ -2453,14 +2667,14 @@ class MsrReaderDialog(QWidget):
         mbm_map = getattr(MFSTATE, "mbm_map", {}) or {}
         entries = []
         for d in (self.parsed or {}).get("datasets") or []:
-            name = d.get("display_name") or d.get("did") or "dataset"
+            name = entry_key(self.parsed, d)
             mfx, points = mfx_map.get(name), mbm_map.get(name)
             if mfx is None or points is None or not getattr(points, "size", 0):
                 continue
-            entries.append({"name": name, "mfx": mfx, "points": points})
+            entries.append({"key": name, "name": entry_title(self.parsed, name, d), "mfx": mfx, "points": points})
         return entries
 
-    def _run_bead_drift_correction(self, gris) -> None:
+    def _run_bead_drift_correction(self, gris, *, keys=None) -> None:
         """Preview, and on confirmation apply, a drift correction from *gris*.
 
         Rewrites ``loc`` from the preserved ``lnc``, so it is idempotent and can
@@ -2469,6 +2683,8 @@ class MsrReaderDialog(QWidget):
         from .drift_correction_dialog import DriftCorrectionDialog
 
         entries = self._drift_correction_entries()
+        if keys is not None:
+            entries = [entry for entry in entries if entry["key"] in keys]
         if not entries:
             QMessageBox.information(
                 self, "Drift correction",
@@ -2492,11 +2708,20 @@ class MsrReaderDialog(QWidget):
             if res.get("error"):
                 self.log(f"[drift] {res.get('name')}: FAILED — {res['error']}")
             else:
+                for key, entry in dataset_items(self.parsed):
+                    if key == res.get("key"):
+                        entry["drift_correction"] = {
+                            field: res[field] for field in
+                            ("gris", "smooth_samples", "reference", "reference_offset")
+                            if field in res}
                 self.log(
                     f"[drift] {res.get('name')}: 'loc' rewritten for "
                     f"{res['n_rows']:,} localizations "
                     f"(median shift {res['median_shift_nm']:.2f} nm, "
                     f"max {res['max_shift_nm']:.2f} nm)")
+        if any(not res.get("error") for res in applied):
+            available = {int(g) for entry in entries for g in entry["points"]["gri"]}
+            self._bead_unchecked_gris = available - {int(g) for g in gris}
         self.log("[drift] 'Open in MINFLUX viewer' will now load the corrected coordinates.")
 
     def _apply_beads_drift_selection(self, dlg, bead_data) -> None:
@@ -2536,6 +2761,9 @@ class MsrReaderDialog(QWidget):
         session = AlignmentSession(self.parsed, self._msr_state(), log=self.log)
         return session._combined_loc_bounds_nm(names)
 
+    def _alignment_datasets(self):
+        return self.parsed.get("datasets") or []
+
     def on_align_channel(self):
         MFSTATE = self._msr_state()
         from ...core.bead_alignment import MIN_BEADS_FOR_ALIGNMENT, align_channels_from_arrays
@@ -2545,7 +2773,7 @@ class MsrReaderDialog(QWidget):
         if self.parsed.get("mode") != "modern":
             QMessageBox.information(self, "Align channel", "Channel alignment is available only for modern MINFLUX datasets.")
             return
-        datasets = self.parsed.get("datasets") or []
+        datasets = self._alignment_datasets()
         if not datasets:
             QMessageBox.critical(self, "Align channel", "No datasets found.")
             return
@@ -2555,7 +2783,8 @@ class MsrReaderDialog(QWidget):
             self._show_single_channel_beads(datasets[0])
             return
         try:
-            ref_name = datasets[0].get("display_name") or datasets[0].get("did") or "channel_1"
+            ref_name = entry_key(self.parsed, datasets[0])
+            ref_title = dataset_title(self.parsed, ref_name)
             ref_mbm = self._aligned_mbm_points(ref_name)
             if ref_mbm is None:
                 QMessageBox.critical(self, "Align channel", "Could not find bead points (`grd/mbm/points`) for the reference channel.")
@@ -2568,24 +2797,25 @@ class MsrReaderDialog(QWidget):
             results = []
             loc_bound_names = [ref_name]
             for ds in datasets[1:]:
-                moving_name = ds.get("display_name") or ds.get("did") or "channel"
+                moving_name = entry_key(self.parsed, ds)
+                moving_title = dataset_title(self.parsed, moving_name)
                 loc_bound_names.append(moving_name)
                 moving_mbm = self._aligned_mbm_points(moving_name)
                 moving_mfx = MFSTATE.mfx_map.get(moving_name)
                 if moving_mbm is None:
-                    raise ValueError(f"Could not find bead points (`grd/mbm/points`) for {moving_name}.")
+                    raise ValueError(f"Could not find bead points (`grd/mbm/points`) for {moving_title}.")
                 if moving_mfx is None:
-                    raise ValueError(f"Could not find `mfx` localizations for {moving_name}.")
+                    raise ValueError(f"Could not find `mfx` localizations for {moving_title}.")
                 moving_mbm_for_alignment = self._filter_mbm_points_to_used_beads(
                     moving_name, moving_mbm, log_prefix="[align]"
                 )
                 result = align_channels_from_arrays(
-                    ref_name, ref_mbm_for_alignment, moving_name, moving_mbm_for_alignment,
+                    ref_title, ref_mbm_for_alignment, moving_title, moving_mbm_for_alignment,
                     transform_type=transform_type)
                 if int(result.bead_ids.size) < MIN_BEADS_FOR_ALIGNMENT:
                     raise ValueError(
                         f"Only {int(result.bead_ids.size)} matched bead(s) between "
-                        f"'{ref_name}' and '{moving_name}'; at least {MIN_BEADS_FOR_ALIGNMENT} "
+                        f"'{ref_title}' and '{moving_title}'; at least {MIN_BEADS_FOR_ALIGNMENT} "
                         f"are required for alignment "
                         f"(check the bead selection in 'Show beads drift').")
                 results.append(result)
@@ -2593,8 +2823,8 @@ class MsrReaderDialog(QWidget):
             self.log(f"[align] failed: {exc}")
             QMessageBox.critical(self, "Align channel", f"Alignment failed:\n{exc}")
             return
-        self.log(f"[align] reference channel: {ref_name}")
-        align_names = {ref_name} | {r.channel2_name for r in results}
+        self.log(f"[align] reference channel: {ref_title}")
+        align_names = loc_bound_names
         gri_to_rid = self._bead_gri_to_rid(align_names)
         excluded = sorted(int(g) for g in (self._bead_unchecked_gris or set()))
         self.log(
@@ -2642,7 +2872,7 @@ class MsrReaderDialog(QWidget):
         from ...core.bead_alignment import RMSE_WARN_NM, alignment_quality_report
 
         reports = [alignment_quality_report(r) for r in results]
-        summary = [f"Reference channel: {ref_name}"] + [
+        summary = [f"Reference channel: {ref_title}"] + [
             f"{result.channel2_name}: matched {result.bead_ids.size}, translation ({result.translation[0]:.3f}, {result.translation[1]:.3f}) nm, RMSE XY {result.rmse:.3f} nm"
             for result in results
         ]
@@ -2670,20 +2900,21 @@ class MsrReaderDialog(QWidget):
 
         from .beads_drift import gather_msr_bead_drift, single_channel_bead_summary
         MFSTATE = self._msr_state()
-        name = ds.get("display_name") or ds.get("did") or "channel_1"
+        name = entry_key(self.parsed, ds)
+        title = dataset_title(self.parsed, name)
         gathered = gather_msr_bead_drift(
             [ds], MFSTATE.mbm_map, getattr(MFSTATE, "mbm_meta_map", None))
         beads = gathered[0]["beads"] if gathered else []
-        data = single_channel_bead_summary(name, beads)
+        data = single_channel_bead_summary(title, beads)
         if data is None:
             QMessageBox.information(
                 self, "Align channel",
-                f"No bead (grd/mbm/points) data to show for the single channel '{name}'.")
+                f"No bead (grd/mbm/points) data to show for the single channel '{title}'.")
             return
         bounds = self._combined_loc_bounds_nm([name])
         excluded = sorted(int(g) for g in (self._bead_unchecked_gris or set()))
         self.log(
-            f"[align] single channel '{name}': no alignment needed — showing "
+            f"[align] single channel '{title}': no alignment needed — showing "
             f"{len(beads)} bead(s) + the data region (per-bead drift). "
             f"user-excluded {len(excluded)} bead(s).")
         self._show_child_dialog(
@@ -2704,6 +2935,12 @@ class MsrReaderDialog(QWidget):
         button that visibly does nothing.
         """
 
+        try:
+            batch_selection = self._batch_field_selection()
+        except ValueError as exc:
+            self.log(f"[batch] {exc}")
+            QMessageBox.warning(self, "Ambiguous batch selection", str(exc))
+            return
         recursive = bool(self.recursive_check.isChecked())
         reproduce_tree = bool(self.reproduce_tree_check.isChecked())
         in_root = self._batch_root(ipath)
@@ -2784,7 +3021,7 @@ class MsrReaderDialog(QWidget):
             mfx_sel=mfx_sel_global, mbm_sel=mbm_sel_global,
             image_names=image_names_global,
             image_indices=self.image_field_selection,
-            field_selection=self.field_selection,
+            field_selection=batch_selection,
             on_conflict=getattr(self, "_export_conflict", "error") or "error",
         )
         task.signals.message.connect(self.log)
@@ -2795,6 +3032,19 @@ class MsrReaderDialog(QWidget):
         from minflux_viewer.ui.common.background_tasks import shared_thread_pool
 
         shared_thread_pool("msr-work").start(task)
+
+    def _batch_field_selection(self):
+        """Existing batch name rules, never another file's raw stack keys."""
+        result = {}
+        entries = dataset_items(self.parsed)
+        for key, entry in entries:
+            if key not in self.field_selection:
+                continue
+            label = entry_label(entry)
+            if sum(entry_label(item) == label for _, item in entries) > 1:
+                raise ValueError(f"Batch selection for repeated label {label!r} is ambiguous; export this file separately.")
+            result[label] = self.field_selection[key]
+        return result
 
     def _run_single_export(self, out_dir: str, formats: list[str]) -> None:
         """Start a single parsed export off-thread, like the existing batch path."""
@@ -2880,6 +3130,10 @@ class MsrReaderDialog(QWidget):
                 f"{header} — {current}" if current else header, fraction)
 
     def _cancel_batch_export(self) -> None:
+        if self._preview_task is not None:
+            self._preview_task.cancel()
+            self._inspection_note("Stopping QC preview at the next safe checkpoint.")
+            return
         if self._batch_task is not None:
             self._batch_task.cancel()
             self._cancel_batch_btn.setEnabled(False)
@@ -3014,6 +3268,7 @@ class MsrReaderDialog(QWidget):
             existing = existing_export_targets(
                 self.parsed, self._msr_state(), out_dir, formats,
                 field_selection=self.field_selection,
+                image_indices=self.image_field_selection,
             )
         except Exception as exc:                                # noqa: BLE001
             self.log(f"[warn] could not check existing outputs: {exc}")
@@ -3136,17 +3391,19 @@ class MsrReaderDialog(QWidget):
         # ------------------------------------------------------------------
         jobs = []
         for ds in datasets_info:
-            key = ds.get("display_name") or ds.get("did") or "dataset"
+            key = entry_key(self.parsed, ds)
             if key not in import_plan:
                 continue
             pbg, used = (self._mbm_naming_metadata(key, ds.get("zroot"))
                          if key in MFSTATE.mbm_map else ({}, []))
+            title = entry_title(self.parsed, key, ds)
             jobs.append({
                 "key": key,
+                "title": title,
                 "entry": ds,
                 "mfx": MFSTATE.mfx_map.get(key),
                 "field_sel": import_plan.get(key),
-                "display_name": f"{msr_path.name} | {key}" if msr_path.name else key,
+                "display_name": f"{msr_path.name} | {title}" if msr_path.name else title,
                 "mbm_points": MFSTATE.mbm_map.get(key),
                 "mbm_points_by_gri": pbg,
                 "mbm_used": used,
@@ -3165,17 +3422,18 @@ class MsrReaderDialog(QWidget):
             n_built = 0
             for i, job in enumerate(jobs):
                 key = job["key"]
+                title = job["title"]
                 logs: list[str] = []
-                report(f"Opening dataset '{key}' ({i + 1}/{n_jobs})")
+                report(f"Opening dataset '{title}' ({i + 1}/{n_jobs})")
                 last_pct = [-1]
 
-                def on_progress(fraction, _i=i, _key=key):
+                def on_progress(fraction, _i=i, _title=title):
                     overall = (_i + max(0.0, min(1.0, fraction))) / max(n_jobs, 1)
                     pct = int(overall * 100)
                     if pct != last_pct[0]:
                         last_pct[0] = pct
-                        signals.progress.emit(overall, _key)
-                    report(f"Opening dataset '{_key}'")       # cancellation checkpoint
+                        signals.progress.emit(overall, _title)
+                    report(f"Opening dataset '{_title}'")       # cancellation checkpoint
 
                 on_progress(0.0)
                 try:
@@ -3251,7 +3509,7 @@ class MsrReaderDialog(QWidget):
         # still be moved or closed, which abandons the open.
         for widget in self.findChildren(QPushButton):
             if running:
-                widget.setProperty("_open_was_enabled", widget.isEnabled())
+                widget.setProperty("_open_was_enabled", not widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled))
                 widget.setEnabled(False)
             else:
                 was = widget.property("_open_was_enabled")
@@ -3299,6 +3557,15 @@ class MsrReaderDialog(QWidget):
         except RuntimeError:          # the dialog is already being torn down
             pass
 
+    @staticmethod
+    def _try_viewer_step(action):
+        """Keep a prepared dataset's GUI operation failure local to that dataset."""
+        try:
+            return action(), None
+        except Exception as error:  # Both mapping and admission use this per-dataset boundary.
+            return None, error
+
+    @gui_action("Install prepared MSR datasets")
     def _on_viewer_open_built(self, built) -> None:
         """Install the built datasets, on the GUI thread."""
         context = self._viewer_open_context
@@ -3316,9 +3583,53 @@ class MsrReaderDialog(QWidget):
         confocal_transform_cache: dict = {}
         imported = []
         imported_indices = []
+        already_open = []
         errors = []
 
-        self._state.log_progress(f"{self._VIEWER_OPEN_HEADER}: added to the viewer.", final=True)
+        # Finish every detached mapping/target decision before replacing a loaded registration.
+        for item in built:
+            dataset = item.get("dataset")
+            if item.get("error") is not None or dataset is None:
+                continue
+            title = dataset_title(self.parsed, item["key"])
+            def map_one(dataset=dataset, title=title):
+                # Confocal mapping stays on this thread: its manual
+                # alignment is a modal dialog parented to this reader.
+                if confocal_options is not None and confocal_options.choices:
+                    from minflux_viewer.ui.analysis.confocal_mapping_dialog import (
+                        apply_confocal_mapping_options,
+                    )
+
+                    mapping_results = apply_confocal_mapping_options(
+                        dataset,
+                        msr_path,
+                        confocal_options,
+                        self,
+                        transform_cache=confocal_transform_cache,
+                    )
+                    for result in mapping_results:
+                        self.log(
+                            f"[viewer confocal] '{result.attribute_name}' on '{title}': "
+                            f"{result.finite_count:,}/{result.total_count:,} localizations in bounds"
+                        )
+            _mapped, mapping_error = self._try_viewer_step(map_one)
+            if mapping_error is not None:
+                if "Manual confocal alignment was cancelled" in str(mapping_error):
+                    self.log("[viewer] Open cancelled before installation; loaded datasets are unchanged.")
+                    self._on_viewer_open_cancelled()
+                    if hasattr(self, "_status"):
+                        self._status.setText("Open cancelled; loaded datasets are unchanged.")
+                    return
+                item["error"] = str(mapping_error)
+        from minflux_viewer.ui.common.msr_reopen import resolve_reader_reopens
+        candidates = [item["dataset"] for item in built if item.get("error") is None and item.get("dataset") is not None]
+        if not resolve_reader_reopens(self._state, parent, self, candidates):
+            self.log("[viewer] Open cancelled; loaded datasets are unchanged.")
+            self._on_viewer_open_cancelled()
+            if hasattr(self, "_status"):
+                self._status.setText("Open cancelled; loaded datasets are unchanged.")
+            return
+
         previous_suspend_auto_render = getattr(self._state, "suspend_auto_render", False)
         # Overlay mode groups channels into one render view, so suppress the
         # per-dataset auto-render and open one grouped view at the end. Individual
@@ -3328,35 +3639,17 @@ class MsrReaderDialog(QWidget):
         try:
             for item in built:
                 key = item["key"]
+                title = dataset_title(self.parsed, key)
                 for line in item["logs"]:
                     self.log(line)
                 if item["error"] is not None:
-                    errors.append(f"Dataset '{key}': {item['error']}")
-                    self.log(f"[error] {key}: {item['error']}")
+                    errors.append(f"Dataset '{title}': {item['error']}")
+                    self.log(f"[error] {title}: {item['error']}")
                     continue
                 dataset = item["dataset"]
                 if dataset is None:
                     continue
-                try:
-                    # Confocal mapping stays on this thread: its manual
-                    # alignment is a modal dialog parented to this reader.
-                    if confocal_options is not None and confocal_options.choices:
-                        from minflux_viewer.ui.analysis.confocal_mapping_dialog import (
-                            apply_confocal_mapping_options,
-                        )
-
-                        mapping_results = apply_confocal_mapping_options(
-                            dataset,
-                            msr_path,
-                            confocal_options,
-                            self,
-                            transform_cache=confocal_transform_cache,
-                        )
-                        for result in mapping_results:
-                            self.log(
-                                f"[viewer confocal] '{result.attribute_name}' on '{key}': "
-                                f"{result.finite_count:,}/{result.total_count:,} localizations in bounds"
-                            )
+                def install_one(dataset=dataset, key=key, title=title):
                     # Everything above was written onto `dataset` itself, and
                     # add_dataset appends that same object -- so nothing may be
                     # re-stamped here. A second pass used to repeat the overlay
@@ -3367,22 +3660,27 @@ class MsrReaderDialog(QWidget):
                     # import invents.
                     idx = self._state.add_dataset(dataset)
                     loaded = self._state.datasets[idx]
+                    if loaded is not dataset:
+                        already_open.append(title)
+                        self.log(f"[viewer] '{title}' is already open; no dataset imported.")
+                        return
                     imported_indices.append(idx)
                     imported.append(key)
-                    self.log(f"[viewer] '{key}' → {loaded.prop.num_loc:,} loc")
-                except Exception as exc:
-                    if "Manual confocal alignment was cancelled" in str(exc):
-                        self.log("[viewer confocal] manual alignment cancelled; open aborted")
-                        errors.append("Open aborted during manual confocal alignment.")
-                        break
-                    errors.append(f"Dataset '{key}': {exc}")
-                    self.log(f"[error] {key}: {exc}")
+                    self.log(f"[viewer] '{title}' → {loaded.prop.num_loc:,} loc")
+                _installed, install_error = self._try_viewer_step(install_one)
+                if install_error is not None:
+                    errors.append(f"Dataset '{title}': {install_error}")
+                    self.log(f"[error] {title}: {install_error}")
         finally:
             self._state.suspend_auto_render = previous_suspend_auto_render
 
+        self._state.log_progress(
+            f"{self._VIEWER_OPEN_HEADER}: {len(imported)} opened; {len(already_open)} already open; {len(errors)} failed.",
+            final=True)
         self._state.status_message.emit(
             f"Opened {len(imported)} dataset(s) from {msr_path.name or 'MSR data'}."
-            if imported else f"{self._VIEWER_OPEN_HEADER}: nothing opened.")
+            if imported else (f"{len(already_open)} dataset(s) already open."
+                              if already_open else f"{self._VIEWER_OPEN_HEADER}: nothing opened."))
 
         # A single imported dataset is standalone, not an overlay channel — drop
         # the provisional overlay assignment as well as the channel color. The
@@ -3410,7 +3708,8 @@ class MsrReaderDialog(QWidget):
                 "Some datasets could not be imported:\n\n" + "\n".join(errors),
             )
         if imported:
-            self.log(f"[viewer] imported {len(imported)} dataset(s): {', '.join(imported)}")
+            self.log(f"[viewer] imported {len(imported)} dataset(s): "
+                     + ", ".join(dataset_title(self.parsed, key) for key in imported))
             parent = self._owner
             # Overlay mode opens one grouped render view here. Individual mode has
             # already opened each dataset's viewers per Preferences > Data (auto-
@@ -3431,7 +3730,8 @@ class MsrReaderDialog(QWidget):
                     RESTACK_DELAY_MS,
                     lambda p=parent, i=list(imported_indices): p.restack_import_windows(i),
                 )
-            self.close()
+            if not getattr(self, "_keep_open_after_import", False):
+                self.close()
 
     def _record_overlay_load_event(self, msr_path, imported, imported_indices,
                                    viewer_transforms, align_choice):
@@ -3441,11 +3741,12 @@ class MsrReaderDialog(QWidget):
         if self._state is None:
             return
         alignment_mode = None
+        imported = [dataset_title(self.parsed, key) for key in imported]
         reference_key = imported[0] if imported else None
         if align_choice:
             alignment_mode, ref_name = align_choice
             if ref_name:
-                reference_key = ref_name
+                reference_key = dataset_title(self.parsed, ref_name)
         for transform in (viewer_transforms or {}).values():
             rc = transform.get("reference_channel")
             if rc:
@@ -3533,18 +3834,24 @@ def open_msr(
     parsed: dict | None = None,
     parse_log=(),
     parse_error: str | None = None,
-) -> None:
+    focus_key: str | None = None,
+    dialog_class=None,
+):
     """Open a new MSR reader dialog for *msr_path* (auto-parses a single file,
     unless the caller already did: see :class:`MsrReaderDialog`)."""
     if not msr_available():
         QMessageBox.warning(parent, "MSR reader not available", msr_unavailable_message())
         return
-    dlg = MsrReaderDialog(state=state, msr_path=msr_path, parent=parent,
-                          parsed=parsed, parse_log=parse_log, parse_error=parse_error)
+    factory = dialog_class or MsrReaderDialog
+    options = dict(parsed=parsed, parse_log=parse_log, parse_error=parse_error)
+    if dialog_class is not None:
+        options["focus_key"] = focus_key
+    dlg = factory(state=state, msr_path=msr_path, parent=parent, **options)
     register_msr_dialog(parent, dlg)
     dlg.show()
     dlg.raise_()
     dlg.activateWindow()
+    return dlg
 
 
 # ---------------------------------------------------------------------------

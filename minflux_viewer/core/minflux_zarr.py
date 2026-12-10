@@ -292,6 +292,7 @@ def capture_native_zarr_metadata(ds, store) -> None:
     archive = zarr2.open(store, mode="r")
     ds.metadata["native_zarr_root_attrs"] = read_zarr_attrs(store, "")
     ds.metadata["native_zarr_mfx_attrs"] = read_zarr_attrs(store, "mfx")
+    _restore_acquisition_facts(ds)
     mbm_path = "grd/mbm" if "grd/mbm" in archive else ("mbm" if "mbm" in archive else None)
     if mbm_path:
         ds.metadata["native_zarr_mbm_attrs"] = read_zarr_attrs(store, mbm_path)
@@ -299,6 +300,16 @@ def capture_native_zarr_metadata(ds, store) -> None:
         ds.metadata["native_zarr_mbm_points_attrs"] = read_zarr_attrs(
             store, "grd/mbm/points"
         )
+        names = ds.metadata["native_zarr_mbm_points_attrs"].get("points_by_gri")
+        if names is not None and "mbm_points_by_gri" not in ds.metadata:
+            ds.metadata["mbm_points_by_gri"] = names
+    # Modern acquisition controls live beside grd, while older files put
+    # the used set on grd/mbm. Effective working selections already on the
+    # dataset take precedence over both native locations.
+    controls = read_zarr_attrs(store, "mbm") if "mbm" in archive else {}
+    used = controls.get("used", ds.metadata.get("native_zarr_mbm_attrs", {}).get("used"))
+    if used is not None and "mbm_used" not in ds.metadata:
+        ds.metadata["mbm_used"] = used
     if "grd/search_0" in archive:
         ds.metadata["native_zarr_search_attrs"] = read_zarr_attrs(store, "grd/search_0")
     if "grd/search_0/points" in archive:
@@ -306,6 +317,31 @@ def capture_native_zarr_metadata(ds, store) -> None:
         ds.metadata["native_zarr_search_points_attrs"] = read_zarr_attrs(
             store, "grd/search_0/points"
         )
+
+
+def _restore_acquisition_facts(ds) -> None:
+    """Recover intrinsic facts from the stored native MFX record."""
+    from .acquisition_time import (
+        acquisition_date_from_zattrs,
+        span_seconds_from_tim,
+        stamp_acquisition,
+    )
+    from .mfx_sequence import extract_sequence_from_zattrs
+
+    attrs = ds.metadata.get("native_zarr_mfx_attrs") or {}
+    if not ds.metadata.get("msr_dataset_did") and attrs.get("did"):
+        ds.metadata["msr_dataset_did"] = str(attrs["did"])
+    if not ds.metadata.get("acquisition_date"):
+        when = acquisition_date_from_zattrs(attrs)
+        if when:
+            span = ds.metadata.get("acquisition_span_s")
+            if span is None:
+                span = span_seconds_from_tim(ds.mfx_raw.get("tim"))
+            stamp_acquisition(ds.metadata, when, span)
+    if not ds.metadata.get("mfx_sequence"):
+        sequence = extract_sequence_from_zattrs(attrs)
+        if sequence:
+            ds.metadata["mfx_sequence"] = sequence
 
 
 def _writer_info(ds) -> dict:
@@ -453,10 +489,10 @@ def _raw_parts(
 
 def _dataset_raw_fingerprint(ds, *, columns=None) -> str:
     """Digest exactly the canonical/native components the writer owns as raw."""
-    from .save import dataset_to_mfx_array, flatten_mfx_array
+    from .save import dataset_to_mfx_columns
 
     if columns is None:
-        columns = flatten_mfx_array(dataset_to_mfx_array(ds))
+        columns = dataset_to_mfx_columns(ds)
 
     points = _mbm_points(ds)
     if points is None:
@@ -563,7 +599,7 @@ def _write_dataset_viewer(root, ds, *, roi_records=None, image_records=None) -> 
 
 def _write_store(ds, target: Path, *, roi_records=None) -> None:
     zarr, _Blosc = _zarr_modules()
-    from .save import dataset_to_mfx_array, flatten_mfx_array
+    from .save import dataset_to_mfx_columns
 
     store = zarr.DirectoryStore(str(target))
     root = zarr.group(store=store, overwrite=True)
@@ -583,7 +619,7 @@ def _write_store(ds, target: Path, *, roi_records=None) -> None:
     mfx.attrs[LAYOUT_ATTR] = "columnar-m2410"
     mfx.attrs[ROLES_ATTR] = _plain_json(getattr(ds.mfx, "roles", {}), path="mfx roles")
     mfx.attrs[FIELD_META_ATTR] = _plain_json(getattr(ds.mfx, "meta", {}), path="mfx metadata")
-    columns = flatten_mfx_array(dataset_to_mfx_array(ds))
+    columns = dataset_to_mfx_columns(ds)
     root.attrs[RAW_FINGERPRINT_ATTR] = _dataset_raw_fingerprint(ds, columns=columns)
     for key, value in columns.items():
         _write_array(mfx, str(key), value)
@@ -709,10 +745,13 @@ def _export_embedded_images(
             parent = dataset_paths[position] / "images"
             dataset_id = dataset_ids[position]
         parent.mkdir(parents=True, exist_ok=True)
-        stem = _image_stem(str(spec.get("name") or f"image_{raw_index}"))
+        base = _image_stem(str(spec.get("name") or f"image_{raw_index}"))
+        stem = base
         names = used.setdefault(parent, set())
-        if stem in names:
-            stem = f"{stem}_{raw_index}"
+        suffix = 1
+        while stem.casefold() in {name.casefold() for name in names}:
+            stem = f"{base}_{raw_index}" if suffix == 1 else f"{base}_{raw_index}_{suffix}"
+            suffix += 1
         names.add(stem)
         target = parent / f"{stem}.tif"
         source = ObfImageSource(msr_path, raw_stack_index=raw_index)
@@ -1256,9 +1295,6 @@ def write_minflux_zarr_project(
     name: str | None = None,
 ) -> Path:
     """Transactionally write a multi-dataset acquisition/overlay bundle."""
-    members = list(datasets)
-    if not members:
-        raise ValueError("A MINFLUX Viewer Zarr project requires at least one dataset.")
     target = Path(path)
     if target.suffix.lower() != ".zarr":
         target = target.with_suffix(".zarr")
@@ -1270,7 +1306,7 @@ def write_minflux_zarr_project(
         raise ValueError(f"Zarr output path exists and is not a directory: {target}")
     if target.exists() and viewer_only:
         return update_minflux_zarr_project_viewer(
-            members,
+            datasets,
             target,
             roi_records=roi_records,
             image_specs=image_specs,
@@ -1291,10 +1327,30 @@ def write_minflux_zarr_project(
             __version__ = "unknown"
         root.attrs[APP_VERSION_ATTR] = str(__version__)
         root.require_group("datasets")
-        dataset_ids = [f"d{position:06d}" for position in range(len(members))]
-        dataset_paths = [temp / "datasets" / dataset_id for dataset_id in dataset_ids]
-        for ds, child in zip(members, dataset_paths):
+        # Accept a lazy acquisition iterator. Only the small project identity
+        # records survive each write, never all members' localization arrays.
+        from types import SimpleNamespace
+
+        members, dataset_ids, dataset_paths = [], [], []
+        iterator = iter(datasets)
+        position = 0
+        while True:
+            try:
+                ds = next(iterator)
+            except StopIteration:
+                break
+            dataset_id = f"d{position:06d}"
+            child = temp / "datasets" / dataset_id
             _write_store(ds, child)
+            members.append(SimpleNamespace(
+                name=ds.name, state=dict(ds.state),
+                metadata={"msr_dataset_did": _dataset_did(ds)}))
+            dataset_ids.append(dataset_id)
+            dataset_paths.append(child)
+            position += 1
+            del ds
+        if not members:
+            raise ValueError("A MINFLUX Viewer Zarr project requires at least one dataset.")
         image_records = _export_embedded_images(
             temp, members, dataset_ids, dataset_paths, image_specs,
         )
@@ -1362,10 +1418,9 @@ def _dataset_from_node(root, source: Path, prefs: dict | None = None):
     ``<pkg>/datasets/d000000`` directory to open, only a group in the archive.
     """
     zarr, _Blosc = _zarr_modules()
-    from minflux_viewer.core.loader_format_readers import load_from_mfx_array
+    from minflux_viewer.core.loader_format_readers import load_from_mfx_columns
 
     from .dataset import AttributeComponent
-    from .save import columns_to_mfx_array
 
     schema = _require_schema(root)
     if "mfx" not in root:
@@ -1377,8 +1432,13 @@ def _dataset_from_node(root, source: Path, prefs: dict | None = None):
     if missing:
         raise MinfluxZarrError("Incomplete mfx component; missing " + ", ".join(missing) + ".")
 
-    ds = load_from_mfx_array(
-        columns_to_mfx_array(columns),
+    # The canonical builder also exposes the scalar DCR alias that a vector
+    # source has. No record-table reconstruction is needed to restore it.
+    if "dcr_0" in columns and "dcr" not in columns:
+        columns["dcr"] = columns["dcr_0"]
+
+    ds = load_from_mfx_columns(
+        columns,
         name=source.name,
         folder=str(source.parent),
         datetime_str=datetime.fromtimestamp(source.stat().st_mtime).strftime(
@@ -1471,6 +1531,7 @@ def _dataset_from_node(root, source: Path, prefs: dict | None = None):
             )
         ds.filter_mask = mask
     ds.metadata["source_format"] = "minflux-viewer zarr v2"
+    _restore_acquisition_facts(ds)
     ds.metadata["minflux_viewer_schema_version"] = schema
     ds.metadata["minflux_viewer_zarr_path"] = str(source)
     return ds

@@ -8,11 +8,13 @@ from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMenu,
     QMessageBox,
+    QPushButton,
     QSplitter,
     QStackedWidget,
     QTableWidget,
@@ -21,15 +23,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from minflux_viewer.ui.common.qt_lifecycle import gui_action
 from minflux_viewer.ui.plots.plot_format import apply_spatial_y_direction
 
 
 class AlignmentPlotWindow(QDialog):
     _single_channel = None   # class default so bypass-__init__ tests see None
+    acquisition_rois = ()
 
     def __init__(self, results, parent=None, data_bounds_nm=None,
                  requested_transform_type=None, single_channel=None,
-                 prefs: dict | None = None):
+                 prefs: dict | None = None, acquisition_rois=()):
         super().__init__(parent)
         # single_channel (dict: name/bead_ids/rids/pos_nm/drift_nm) → no alignment;
         # show the beads + data region + a per-bead drift table.
@@ -80,6 +84,7 @@ class AlignmentPlotWindow(QDialog):
         # (min_xyz, max_xyz) nm bounding box of all datasets' raw localizations,
         # drawn as a view-aware wireframe data-range box. None = bead bounds.
         self.data_bounds_nm = data_bounds_nm
+        self.acquisition_rois = acquisition_rois
         self.visibility = {}
         self._items = {}
         self._axis_indices = (0, 1)
@@ -111,6 +116,11 @@ class AlignmentPlotWindow(QDialog):
         self.hover_label = QLabel("Hover near a point to see channel and coordinates (µm).")
         controls.addWidget(self.hover_label)
         layout.addLayout(controls)
+        if self._single_channel is None and hasattr(parent, "_write_alignment_transform_csv"):
+            save_transform = QPushButton("Save current transform matrix…")
+            save_transform.setToolTip("Save the fit for the currently checked beads, including changes made in this plot.")
+            save_transform.clicked.connect(lambda _checked=False: self._save_current_transform())
+            layout.addWidget(save_transform)
 
         # Readout #1: fit-quality banner (RMSE per moving channel + a warning when
         # the fiducial registration is poor). Refreshed live on bead selection change.
@@ -303,6 +313,25 @@ class AlignmentPlotWindow(QDialog):
         self._draw()
         self._refresh_readouts()
         self._writeback_selection()
+
+    @gui_action("Save alignment transform")
+    def _save_current_transform(self):
+        from minflux_viewer.core.bead_alignment import align_channels_from_bead_positions
+
+        if any(not current["valid"] for current in self._current):
+            raise ValueError("At least two included matched beads are needed for every moving dataset.")
+        results = []
+        for base, current in zip(self._base, self._current):
+            included = current["included"]
+            results.append(align_channels_from_bead_positions(
+                base["ref_name"], base["mov_name"], base["bead_ids"][included],
+                base["ref_xyz"][included], base["mov_xyz"][included],
+                base["ref_counts"][included], base["mov_counts"][included],
+                transform_type=self._requested_transform_type))
+        default = self._owner._channel_alignment_defaults()["transform"]
+        path, _filter = QFileDialog.getSaveFileName(self, "Save current alignment transform", default, "CSV (*.csv)")
+        if path:
+            self._owner._write_alignment_transform_csv(path, results)
 
     def _writeback_selection(self):
         """Persist the current bead selection to the owning MSR-reader dialog so a
@@ -686,6 +715,7 @@ class AlignmentPlotWindow(QDialog):
             self._items[key] = item
         self._draw_bead_id_labels()
         self._draw_data_range_box()
+        self._draw_acquisition_rois()
         labels = self._axis_labels()
         self.plot.setLabel("bottom", labels[0], units="µm")
         self.plot.setLabel("left", labels[1], units="µm")
@@ -730,6 +760,16 @@ class AlignmentPlotWindow(QDialog):
             return None
         return (float(mins[x_idx]), float(mins[y_idx]),
                 float(maxs[x_idx]), float(maxs[y_idx]))
+
+    def _draw_acquisition_rois(self):
+        if self._view_mode != "XY":
+            return
+        import pyqtgraph as pg
+
+        for number, roi in enumerate(self.acquisition_rois, 1):
+            x0, y0, x1, y1 = np.asarray([roi.x0, roi.y0, roi.x1, roi.y1]) * 1e6
+            self.plot.plot([x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0],
+                           pen=pg.mkPen((0, 155, 190), width=2), name=f"acquisition ROI {number}")
 
     def _draw_data_range_box(self):
         import pyqtgraph as pg
@@ -836,6 +876,10 @@ class AlignmentPlotWindow(QDialog):
         if box is not None:
             corners = np.array([[box[0], box[1]], [box[2], box[3]]], dtype=np.float64)
             xy = np.vstack([xy, corners]) if xy.size else corners
+        if self.acquisition_rois and self._view_mode == "XY":
+            corners = np.array([[roi.x0, roi.y0] for roi in self.acquisition_rois]
+                               + [[roi.x1, roi.y1] for roi in self.acquisition_rois]) * 1e6
+            xy = np.vstack([xy, corners])
         if xy.size == 0:
             return
         mins = xy.min(axis=0)

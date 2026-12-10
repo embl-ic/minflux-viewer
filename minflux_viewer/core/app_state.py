@@ -94,6 +94,7 @@ DEFAULT_PREFS: dict = {
         "num_file_history": 5,
         "keep_last_folder": True,
         "default_folder": str(Path.home()),
+        "msr_open_mode": "reader",  # vendor files; saved application files restore directly
         "recent_files": [],
         "confirm_overwrite": True,
         "close_paraview_on_exit": True,
@@ -217,6 +218,8 @@ DEFAULT_PREFS: dict = {
         "msr_export_folder": "",
         "msr_last_open_folder": "",
         "msr_remember_last": True,
+        "msr_omit_long_file_names": True,
+        "msr_file_name_omit_position": "end",
         # -- extension layer -------------------------------------------------
         # These keys are declared together, by the extension-layer foundation
         # phase, so the plugin-discovery and external-library work can proceed

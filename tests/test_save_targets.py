@@ -415,7 +415,7 @@ def test_metadata_only_writes_a_matchable_sidecar(tmp_path):
     payload = json.loads(out.read_text(encoding="utf-8"))
     # findable by DID even with no data file to name
     assert sidecar_identity(payload)["did"] == "did-abc"
-    assert payload["data_file"] is None
+    assert payload["data_stem"] is None
     assert not is_snapshot_recipe(payload)
     assert payload["calibration"]["z_scaling_factor"] == 0.67
     assert len(payload["filters"]) == 1 and len(payload["rois"]) == 1

@@ -31,6 +31,7 @@ __all__ = [
     "is_mbm_points_fields",
     "is_mbm_points_file",
     "read_mbm_points",
+    "read_mbm_companion",
 ]
 
 #: Fields ``extract_bead_drift`` needs; ``str`` (PMT signal) is optional.
@@ -293,3 +294,64 @@ def read_mbm_points(path, *, content: str | None = None) -> np.ndarray:
             f"'{target.name}' is not an MBM bead table (found columns: {found})."
         )
     return _points_from_columns(columns)
+
+
+def _export_metadata_document(path: Path, kind: str) -> dict | None:
+    """Only explicitly marked acquisition metadata can annotate a bead table."""
+    from .msr_export_metadata import MARKER, SCHEMA
+
+    if not path.exists():
+        return None
+    with path.open(encoding="utf-8-sig") as stream:
+        document = json.load(stream)
+    if not isinstance(document, dict) or MARKER not in document:
+        return None
+    marker = document[MARKER]
+    if not isinstance(marker, dict):
+        raise ValueError(f"Invalid MSR export marker in {path.name}")
+    if marker.get("kind") != kind:
+        return None
+    if marker.get("schema") != SCHEMA:
+        raise ValueError(f"Unsupported MSR export metadata schema in {path.name}")
+    if not isinstance(document.get("content"), dict):
+        raise ValueError(f"Invalid MSR export metadata content in {path.name}")
+    return document
+
+
+def read_mbm_companion(path, *, content: str | None = None) -> tuple[np.ndarray, dict]:
+    """Read points with their sibling bead names, used set and recorded ROIs.
+
+    Bare tables remain supported. Annotation uses marked siblings in the same
+    folder; it never reopens the original MSR or a large localization table.
+    """
+    from .acquisition_metadata import rois_from_attrs, unique_rois
+
+    target = Path(path)
+    points = read_mbm_points(target, content=content)
+    document = _export_metadata_document(target.with_name(target.stem + "_metadata.json"), "mbm_metadata")
+    if document is None:
+        return points, {}
+    metadata = dict(document["content"])
+    pbg, used = metadata.get("points_by_gri", {}), metadata.get("used", [])
+    pbg = {} if pbg is None else pbg
+    used = [] if used is None else used
+    if not isinstance(pbg, dict) or not all(isinstance(value, dict) for value in pbg.values()):
+        raise ValueError("Invalid bead-name mapping in MBM metadata")
+    if not isinstance(used, list) or not all(isinstance(value, str) for value in used):
+        raise ValueError("Invalid used-bead list in MBM metadata")
+    if pbg:
+        known = {int(value.get("gri", key)) for key, value in pbg.items()}
+        missing = {int(value) for value in points["gri"]} - known
+        if missing:
+            raise ValueError(f"MBM metadata does not describe the table's bead IDs: {sorted(missing)}")
+    metadata["acquisition_rois"] = []
+    if target.stem.lower().endswith("_mbm"):
+        attrs = _export_metadata_document(target.with_name(target.stem[:-4] + "_metadata.json"), "source_metadata")
+        if attrs is not None:
+            for identity in ("source", "dataset_key", "did"):
+                if document.get(identity) is not None and attrs.get(identity) is not None and document[identity] != attrs[identity]:
+                    raise ValueError(f"MBM and source metadata disagree on {identity}")
+            did = document.get("did") or attrs.get("did")
+            metadata["acquisition_rois"] = [roi for roi in unique_rois(rois_from_attrs(attrs["content"].get("", {})))
+                                             if did and roi.did == did]
+    return points, metadata

@@ -79,12 +79,16 @@ def _restore_native_acquisition(ds: MinfluxDataset, meta: dict, applied: list[st
             f"{match.reason}")
         return
     ds.metadata["native_zarr_mfx_attrs"] = dict(record)
+    root_attrs = block.get("root_attrs") if isinstance(block, dict) else None
+    if isinstance(root_attrs, dict) and "native_zarr_root_attrs" not in ds.metadata:
+        ds.metadata["native_zarr_root_attrs"] = dict(root_attrs)
     # Where the record came from and on what evidence, kept beside it (not in
     # Imspector's record itself) and carried by every format that carries the
     # metadata: a record matched by file name alone stays marked as such.
     provenance: dict[str, object] = {
         "source": "processing sidecar",
         "sidecar_data_file": str(meta.get("data_file") or ""),
+        "sidecar_data_stem": str(meta.get("data_stem") or ""),
         "matched_by": match.basis, "verified": match.verified}
     earlier = block.get("provenance") if isinstance(block, dict) else None
     if isinstance(earlier, dict) and earlier:
@@ -114,6 +118,9 @@ def apply_metadata_recipe(ds: MinfluxDataset, meta: dict) -> list[str]:
     # for: the identity must match BEFORE anything from this recipe is copied
     # onto the dataset (the DID restore would otherwise make every recipe match),
     # and a record the dataset already has is never replaced.
+    from .reference_metadata import restore_reference_metadata
+
+    restore_reference_metadata(ds, meta, applied)
     _restore_native_acquisition(ds, meta, applied)
 
     # Identity, restored silently (it is provenance, not processing, so it is
@@ -272,13 +279,14 @@ def read_metadata_sidecar(data_path: str | Path) -> tuple[Path, dict] | None:
     one (an unreadable file is "not a sidecar", never an error, because this
     runs speculatively for every data file opened).
     """
-    from minflux_viewer.core.save import metadata_sidecar_path
+    from minflux_viewer.core.save import existing_metadata_sidecar_path
 
-    side = metadata_sidecar_path(data_path)
-    if not side.is_file():
-        return None
-    meta = read_metadata_file(side)
-    return None if meta is None else (side, meta)
+    side = existing_metadata_sidecar_path(data_path)
+    if side.is_file():
+        meta = read_metadata_file(side)
+        if meta is not None:
+            return side, meta
+    return None
 
 
 def apply_metadata_sidecar(ds: MinfluxDataset, data_path: str | Path) -> bool:

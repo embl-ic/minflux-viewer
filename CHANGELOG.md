@@ -1,5 +1,75 @@
 # Changelog
 
+## Unreleased
+
+- MSR Reader adds files and folders through one multi-select menu. Input
+  selection stays separate from explicit parsing. File numbers, folder ranges,
+  file-group shading and configurable filename omission organize both panes.
+- Native MSR array Preview/Plot supports first, last and specific iteration IDs,
+  defaulting to the last actual iteration of valid localizations. Position
+  components and exact table timestamps are retained; record-level fields also
+  honor the validity filter.
+- One MBM / Drift / Alignment window combines bead information, source-scoped
+  bead selection, drift preview/apply/undo and current-fit alignment CSVs.
+  Alignment choices preserve Undo, and reopening corrected data offers update,
+  separate copy or cancel. Confocal mapping failures skip the affected channel
+  and report an import warning; explicit cancellation stops the whole open.
+
+- MSR exports preserve acquisition dates and recorded used-bead selections in
+  Viewer Zarr. Flat localization tables have portable processing sidecars with
+  acquisition records and selected reference beads. Numeric JSON writes standard
+  `null` for non-finite values and restores it as NaN. Exports prepare each
+  dataset once, omit display computations and stream Zarr members sequentially.
+
+- CSV loading preserves legacy MINFLUX status words and larger sequence/thread
+  IDs instead of narrowing them to one byte. Flat MBM companions recover bead
+  names, the recorded used-bead set and acquisition ROIs from their marked
+  metadata siblings.
+
+- Parsed MSR file views can be reordered, duplicated and removed without changing
+  source files. Inspection follows the selected source/datasets, including
+  multi-file bead plots. Export choices use horizontal dataset columns with
+  associated images, and selected-array exports also support MAT. Metadata
+  export adds one complete hierarchy JSON, including every native node's attrs.
+
+- Reader export-selection controls recover after previews and viewer opening.
+  The Files / folders pane retains full names with horizontal scrolling; only
+  parsed content abbreviates long labels. Export format labels distinguish
+  MINFLUX/MBM tables from sequence, image, metadata and search-array companions.
+
+- MSR Reader & Converter now keeps an expandable file/folder list, appends dropped
+  inputs, and separates previews, complete dataset opening and export choices.
+  Acquisition sequences, MBM information and image series have visible actions.
+- Preferences select Reader or Direct opening for vendor MSRs. Saved viewer MSRs
+  still restore directly. Dataset Manager can reopen the source in MSR Reader.
+  Plain Reader Open uses recorded coordinates; alignment/image mapping is a
+  separate action. Field-subset opening is replaced by export and reload.
+- Source stack identities prevent same-label datasets from borrowing data or
+  being dropped. Image selections no longer carry between source files. Bead
+  corrections retain naming and replayable reference offsets; image outputs
+  honor conflict rules and preserve existing files on a failed replacement.
+- Scripting API 1.5 adds `mfv.io.msr` for detached acquisition reading and MSR
+  conversion jobs, including native sequences, bead/source metadata and images.
+  MSR conversion skips existing paths without receipts; the existing
+  `mfv.io.batch` content-verified resume contract is unchanged.
+- Conversion reports and manifests link primary outputs as well as metadata.
+  Stopped jobs retain partial results, and destination-name collisions are
+  refused before conversion writes.
+- Reader inspection gets a resizable content area, a collapsible file pane and
+  explicit current/selected/all export scopes. Action buttons open their intended
+  tools, errors are copyable, and metadata dialogs identify the selected path.
+  A single MBM bead can be inspected with recorded acquisition ROI outlines;
+  alignment plots can save the current fit after changing the bead selection.
+- MSR QC previews use bounded worker reads and virtual tables. Nested records
+  show summaries; plots require numeric fields and limit rows, components and
+  layers. Large metadata previews are abbreviated with complete JSON available
+  through Copy JSON. OBF image reads run in the background from the first plane.
+- Reader source entries can open their file location. Parsed columns resize
+  manually, long paths no longer set dialog width, and export contents are
+  edited in a separate dialog. A confocal mapping QC tool previews image signal
+  without loading a dataset. Loaded MBM views include recorded acquisition ROIs
+  in the same coordinate frame as the beads.
+
 ## v0.4.5
 
 Adds data-driven Auto filtering, FRC resolution over acquisition time and raw `.npy`

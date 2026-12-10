@@ -22,7 +22,8 @@ from minflux_viewer.ui.dialogs.plot_style_dialog import PlotStyleDialog
 
 
 class PlotWindow(QDialog):
-    def __init__(self, data, title: str = "Plot", parent=None, label: str | None = None, mode: str | None = None):
+    def __init__(self, data, title: str = "Plot", parent=None, label: str | None = None, mode: str | None = None,
+                 *, rows_are_points: bool = False):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setWindowFlags(Qt.WindowType.Window)
@@ -31,6 +32,7 @@ class PlotWindow(QDialog):
         self._datasets: list[dict[str, Any]] = []
         self._owner = parent
         self._controls: dict[int, dict[str, Any]] = {}
+        self._rows_are_points = rows_are_points
 
         import pyqtgraph as pg
 
@@ -52,6 +54,7 @@ class PlotWindow(QDialog):
         top.addWidget(self.mode)
         top.addStretch(1)
         layout.addLayout(top)
+        layout.addWidget(QLabel("QC sample: at most 20,000 rows, 8 numeric components and 8 layers. Full data: Open/Export."))
         layout.addWidget(self.plot)
         self.layer_controls = QGroupBox("Plot layers")
         self.layer_controls_layout = QVBoxLayout(self.layer_controls)
@@ -61,15 +64,12 @@ class PlotWindow(QDialog):
         self.add_data(data, label or title, redraw=True)
 
     @staticmethod
-    def _to_series_matrix(a: np.ndarray) -> np.ndarray:
-        if a.ndim == 1:
-            return a.reshape(-1, 1)
-        if a.ndim > 2:
-            return a.reshape(a.shape[0], -1)
-        r, c = a.shape
-        if r in (2, 3) and c not in (2, 3):
-            return a.T
-        return a
+    def _to_series_matrix(a: np.ndarray, *, rows_are_points=False) -> np.ndarray:
+        from .preview_data import MAX_PLOT_ROWS, prepare_array
+
+        if not rows_are_points and a.ndim == 2 and a.shape[0] in (2, 3) and a.shape[1] not in (2, 3):
+            a = a.T
+        return prepare_array(None, "", cached=a, cached_path="", rows=MAX_PLOT_ROWS, plot=True)["data"]
 
     @staticmethod
     def _finite_bounds(series: np.ndarray, mode: str) -> tuple[np.ndarray, np.ndarray] | None:
@@ -91,7 +91,10 @@ class PlotWindow(QDialog):
     def add_data(self, data, label: str, redraw: bool = True) -> None:
         import pyqtgraph as pg
 
-        series = self._to_series_matrix(np.asarray(data))
+        from .preview_data import MAX_SELECTIONS
+        if len(self._datasets) >= MAX_SELECTIONS:
+            raise ValueError("QC plots support at most 8 layers; open a new plot window.")
+        series = self._to_series_matrix(np.asarray(data), rows_are_points=self._rows_are_points)
         idx = len(self._datasets)
         color = pg.intColor(idx, hues=max(idx + 2, 2))
         self._datasets.append({
@@ -137,10 +140,13 @@ class PlotWindow(QDialog):
 
     def can_overlay(self, data) -> tuple[bool, str]:
         """Return whether *data* is visually compatible with this plot window."""
+        from .preview_data import MAX_SELECTIONS
+        if len(self._datasets) >= MAX_SELECTIONS:
+            return False, "QC layer limit reached"
         if not self._datasets:
             return True, ""
         mode = self.mode.currentText()
-        new_series = self._to_series_matrix(np.asarray(data))
+        new_series = self._to_series_matrix(np.asarray(data), rows_are_points=self._rows_are_points)
         existing_bounds = [
             self._finite_bounds(ds["series"], mode)
             for ds in self._datasets

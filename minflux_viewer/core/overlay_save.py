@@ -3,7 +3,7 @@
 ``.mat``/``.npy``/``.json``/``.csv`` hold **one** dataset each -- that is not
 changing. An overlay is therefore several files, and what makes them a set again
 is the folder they share plus an ``overlay`` block in each one's metadata
-sidecar naming its siblings **by filename**.
+sidecar naming its siblings **by filename stem**, independently of format.
 
 Why filenames and not paths: the set has to survive being moved or renamed as a
 whole, which is exactly how a folder of results travels between machines. Why in
@@ -110,14 +110,14 @@ def default_group_name(datasets, fallback: str = "overlay") -> str:
 
 
 def overlay_block(datasets, data_files, *, index: int, group_id: str = "") -> dict:
-    """The ``overlay`` block for member *index* of a saved group."""
+    """The format-neutral ``overlay`` block for member *index* of a saved group."""
     members = []
     for position, (ds, filename) in enumerate(zip(datasets, data_files)):
         state = getattr(ds, "state", {}) or {}
         meta = getattr(ds, "metadata", {}) or {}
         members.append({
             "name": str(getattr(ds, "name", "") or ""),
-            "data_file": str(filename),
+            "data_stem": Path(filename).stem,
             "did": str(meta.get("msr_dataset_did") or ""),
             "index": int(state.get("overlay_index", position) or 0),
             "lut": state.get("overlay_lut"),
@@ -167,7 +167,11 @@ def save_overlay_group(datasets, folder, fmt: str, *, names=None,
     target.mkdir(parents=True, exist_ok=True)
     if builtin_writer and fmt in {"mat", "npy", "json", "csv"}:
         from .file_transactions import file_transaction
-        from .save import metadata_sidecar_path
+        from .save import (
+            _validate_shared_recipe,
+            existing_metadata_sidecar_path,
+            metadata_sidecar_path,
+        )
         targets = []
         sidecars = []
         for filename in data_files:
@@ -177,8 +181,12 @@ def save_overlay_group(datasets, folder, fmt: str, *, names=None,
             if (include or {}).get("recipe", True):
                 targets.append(metadata_sidecar_path(data_path))
         with file_transaction(targets, protected=sidecars) as staged:
-            if not (include or {}).get("recipe", True) and any(path.exists() for path in sidecars):
+            recipes = (include or {}).get("recipe", True)
+            if not recipes and any(existing_metadata_sidecar_path(target / name).exists() for name in data_files):
                 raise ValueError("An existing overlay recipe would become stale; include recipes or choose new output names.")
+            if recipes:
+                for ds, filename in zip(datasets, data_files):
+                    _validate_shared_recipe(ds, target / filename, content, filter_mode=filter_mode)
             save_overlay_group(datasets, staged[targets[0]].parent, fmt=fmt,
                                names=stems, content=content, include=include,
                                filter_mode=filter_mode, roi_records_for=roi_records_for,
@@ -251,8 +259,10 @@ def missing_members(block: dict, loaded_files) -> list[dict]:
     sidecars recorded, so it survives the folder being moved or renamed.
     """
     have = {str(name).casefold() for name in loaded_files if name}
+    stems = {Path(name).stem.casefold() for name in have}
     return [member for member in (block.get("members") or [])
-            if str(member.get("data_file") or "").casefold() not in have]
+            if (str(member["data_stem"]).casefold() not in stems if member.get("data_stem")
+                else str(member.get("data_file") or "").casefold() not in have)]
 
 
 def resolve_siblings(block: dict, folder, loaded_files) -> tuple[list, list]:
@@ -263,11 +273,19 @@ def resolve_siblings(block: dict, folder, loaded_files) -> tuple[list, list]:
     risk pairing with a same-named file from a different acquisition.
     """
     folder = Path(folder)
+    loaded_files = list(loaded_files)
+    extensions = {Path(name).suffix.lower() for name in loaded_files if name}
     found, absent = [], []
     for member in missing_members(block, loaded_files):
-        candidate = folder / str(member.get("data_file") or "")
-        if candidate.is_file():
-            found.append((member, candidate))
+        if member.get("data_stem"):
+            stem = str(member["data_stem"])
+            candidates = [folder / (stem + ext) for ext in extensions]
+            candidates = [path for path in candidates if path.is_file()]
+        else:
+            candidate = folder / str(member.get("data_file") or "")
+            candidates = [candidate] if candidate.is_file() else []
+        if len(candidates) == 1:
+            found.append((member, candidates[0]))
         else:
             absent.append(member)
     return found, absent

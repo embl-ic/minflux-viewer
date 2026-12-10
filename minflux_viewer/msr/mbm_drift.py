@@ -192,9 +192,8 @@ def per_bead_curves(points, gris, times, *,
     return out
 
 
-def corrected_loc(mfx, points, gris, *,
-                  smooth_samples: float = DEFAULT_SMOOTH_SAMPLES,
-                  reference: str = "start") -> np.ndarray:
+def _corrected_loc_and_reference(mfx, points, gris, *,
+                                 smooth_samples, reference, reference_offset=None):
     """The drift-corrected ``loc`` array (metres) for one dataset's ``mfx``.
 
     Computed from ``lnc``, so it is independent of whatever correction ``loc``
@@ -227,11 +226,17 @@ def corrected_loc(mfx, points, gris, *,
         raise DriftCorrectionError(
             "This dataset has no 'tim' field to place the beads against.")
 
+    if reference not in {"start", "centroid", "none"}:
+        raise ValueError(f"unknown reference {reference!r}")
     lnc = np.asarray(mfx[UNCORRECTED_FIELD], dtype=float)
     times = np.asarray(mfx["tim"], dtype=float).ravel()
     drift = drift_at(points, gris, times, smooth_samples=smooth_samples)
 
-    if reference == "start":
+    if reference_offset is not None:
+        ref = np.asarray(reference_offset, dtype=float)
+        if ref.shape != (3,) or not np.isfinite(ref).all():
+            raise ValueError("reference_offset must be three finite coordinates in metres")
+    elif reference == "start":
         finite = np.isfinite(times)
         t_ref = float(times[finite].min()) if finite.any() else float(times[0])
         ref = drift_at(points, gris, [t_ref], smooth_samples=smooth_samples)[0]
@@ -249,36 +254,58 @@ def corrected_loc(mfx, points, gris, *,
         ref = np.zeros(3)
     else:
         raise ValueError("unknown reference %r" % (reference,))
-    return lnc - (drift - ref)
+    return lnc - (drift - ref), ref
 
 
-def apply_correction(mfx, points, gris, *,
+def corrected_loc(mfx, points, gris, *,
+                  smooth_samples: float = DEFAULT_SMOOTH_SAMPLES,
+                  reference: str = "start", reference_offset=None) -> np.ndarray:
+    """Correct from preserved lnc, optionally replaying a resolved metre offset."""
+    loc, _offset = _corrected_loc_and_reference(
+        mfx, points, gris, smooth_samples=smooth_samples, reference=reference,
+        reference_offset=reference_offset)
+    return loc
+
+
+def prepare_correction(mfx, points, gris, *,
                      smooth_samples: float = DEFAULT_SMOOTH_SAMPLES,
-                     reference: str = "start") -> dict:
-    """Rewrite ``mfx['loc']`` **in place** and report what changed.
+                     reference: str = "start", reference_offset=None) -> tuple[np.ndarray, dict]:
+    """Prepare detached coordinates and report their change without mutating input.
 
-    In place because the parsed-result dataset entries and the reader's
-    ``mfx_map`` hold the *same* array objects — mutating the field updates both,
-    so a subsequent "Open in MINFLUX viewer" loads the corrected coordinates
-    without any further plumbing.
-
-    Returns ``{"n_rows", "median_shift_nm", "max_shift_nm", "gris"}`` where the
+    Returns coordinates, row/shift statistics plus the selected ``gris``, ``smooth_samples``,
+    ``reference`` mode and resolved three-value ``reference_offset`` in metres.
+    Passing that offset back replays even a centroid reference exactly. The
     shifts describe how far this correction moved ``loc`` from where it was —
     i.e. the difference from the *previous* (online) correction, not the total
     drift removed.
     """
-    new_loc = corrected_loc(mfx, points, gris,
-                            smooth_samples=smooth_samples, reference=reference)
+    gris = sorted(int(g) for g in gris)
+    new_loc, offset = _corrected_loc_and_reference(
+        mfx, points, gris, smooth_samples=smooth_samples, reference=reference,
+        reference_offset=reference_offset)
     old_loc = np.asarray(mfx[CORRECTED_FIELD], dtype=float)
     moved = np.linalg.norm(new_loc - old_loc, axis=1)
     finite = np.isfinite(moved)
-    mfx[CORRECTED_FIELD] = new_loc
-    return {
+    return new_loc, {
         "n_rows": int(finite.sum()),
         "median_shift_nm": float(np.median(moved[finite]) * 1e9) if finite.any() else 0.0,
         "max_shift_nm": float(moved[finite].max() * 1e9) if finite.any() else 0.0,
-        "gris": sorted(int(g) for g in gris),
+        "gris": gris,
+        "reference_offset": offset.tolist(),
+        "smooth_samples": float(smooth_samples),
+        "reference": reference,
     }
+
+
+def apply_correction(mfx, points, gris, *,
+                     smooth_samples: float = DEFAULT_SMOOTH_SAMPLES,
+                     reference: str = "start", reference_offset=None) -> dict:
+    """Apply the same detached correction proposal to the live native array."""
+    coordinates, result = prepare_correction(
+        mfx, points, gris, smooth_samples=smooth_samples, reference=reference,
+        reference_offset=reference_offset)
+    mfx[CORRECTED_FIELD] = coordinates
+    return result
 
 
 def used_bead_gris(store) -> list[int]:

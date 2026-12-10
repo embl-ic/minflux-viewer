@@ -8,13 +8,31 @@ import numpy as np
 
 from minflux_viewer.core.bead_alignment import TRANSFORM_RIGID_XY_Z
 
+from .entry_identity import dataset_items, dataset_title
+from .session import state_namespace_for
+
 
 class AlignmentSession:
     def __init__(self, parsed: dict, msr_state: SimpleNamespace, *,
                  log: Callable[[str], None], excluded: set[int] | None = None,
                  transform_type: str = TRANSFORM_RIGID_XY_Z) -> None:
         self.parsed = parsed
-        self._session_state = msr_state
+        normalized = state_namespace_for({
+            **parsed,
+            "mfx_map": getattr(msr_state, "mfx_map", {}),
+            "mbm_map": getattr(msr_state, "mbm_map", {}),
+            "mbm_meta_map": getattr(msr_state, "mbm_meta_map", {}),
+        })
+        # Preserve callers' namespace when its maps already identify every entry.
+        maps_match = True
+        for field in ("mfx_map", "mbm_map", "mbm_meta_map"):
+            original = getattr(msr_state, field, {})
+            resolved = getattr(normalized, field)
+            if original.keys() != resolved.keys() or any(
+                    original[key] is not value for key, value in resolved.items()):
+                maps_match = False
+                break
+        self._session_state = msr_state if maps_match else normalized
         self.log = log
         self._bead_unchecked_gris = excluded or set()
         self._transform_type = transform_type
@@ -22,20 +40,18 @@ class AlignmentSession:
     def _msr_state(self):
         return self._session_state
 
+    def _dataset_title(self, key: str) -> str:
+        return dataset_title(self.parsed, key)
+
     def _mbm_transform_type(self) -> str:
         return self._transform_type
 
     def _viewer_selected_dataset_names(self, import_plan: dict[str, set[str] | None]) -> list[str]:
-        return [
-            ds.get("display_name") or ds.get("did") or "dataset"
-            for ds in self.parsed.get("datasets", [])
-            if (ds.get("display_name") or ds.get("did") or "dataset") in import_plan
-        ]
+        return [key for key, _entry in dataset_items(self.parsed) if key in import_plan]
 
 
     def _viewer_zroot_for_dataset_name(self, name: str) -> str | None:
-        for ds in self.parsed.get("datasets", []) or []:
-            key = ds.get("display_name") or ds.get("did") or "dataset"
+        for key, ds in dataset_items(self.parsed):
             if key == name:
                 return ds.get("zroot")
         return None
@@ -53,7 +69,7 @@ class AlignmentSession:
         ref_name = selected[0]
         ref_mbm = self._aligned_mbm_points(ref_name)
         if ref_mbm is None:
-            return False, f"no bead points for reference dataset {ref_name}"
+            return False, f"no bead points for reference dataset {self._dataset_title(ref_name)}"
         # 2 matched beads suffice (translational XYZ); the transform mode is
         # downgraded to what the matched-bead count supports — see
         # alignment.effective_transform_type.
@@ -66,25 +82,25 @@ class AlignmentSession:
         if ref_used is not None:
             ref_ids &= ref_used
             if not ref_ids:
-                return False, f"reference dataset {ref_name} has no metadata-marked used beads"
+                return False, f"reference dataset {self._dataset_title(ref_name)} has no metadata-marked used beads"
         if len(ref_ids) < min_beads:
             return False, f"reference dataset has {len(ref_ids)} usable bead(s); need at least {min_beads}"
         for moving_name in selected[1:]:
             moving_mbm = self._aligned_mbm_points(moving_name)
             if moving_mbm is None:
-                return False, f"no bead points for {moving_name}"
+                return False, f"no bead points for {self._dataset_title(moving_name)}"
             try:
                 moving_ids = set(extract_bead_summaries(moving_mbm))
             except (IndexError, KeyError, TypeError, ValueError) as exc:
-                return False, f"bead points for {moving_name} are not parseable ({exc})"
+                return False, f"bead points for {self._dataset_title(moving_name)} are not parseable ({exc})"
             moving_used = self._viewer_used_bead_gri_for_dataset(moving_name)
             if moving_used is not None:
                 moving_ids &= moving_used
                 if not moving_ids:
-                    return False, f"{moving_name} has no metadata-marked used beads"
+                    return False, f"{self._dataset_title(moving_name)} has no metadata-marked used beads"
             matched = len(ref_ids & moving_ids)
             if matched < min_beads:
-                return False, f"{moving_name} has {matched} usable bead(s) matching the reference; need at least {min_beads}"
+                return False, f"{self._dataset_title(moving_name)} has {matched} usable bead(s) matching the reference; need at least {min_beads}"
         return True, ""
 
 
@@ -107,8 +123,8 @@ class AlignmentSession:
             if used_names and name_to_gri:
                 used_gri = {name_to_gri[n] for n in used_names if n in name_to_gri}
                 if used_gri:
-                    self.log(f"{log_prefix} {name}: using {len(used_gri)} "
-                             f"metadata-marked used bead(s) (legacy MBM)")
+                    self.log(f"{log_prefix} {self._dataset_title(name)}: using {len(used_gri)} "
+                             f"metadata-marked used bead(s)")
                     return used_gri
 
         zroot = self._viewer_zroot_for_dataset_name(name)
@@ -125,12 +141,12 @@ class AlignmentSession:
             if missing:
                 preview = ", ".join(missing[:5])
                 suffix = "..." if len(missing) > 5 else ""
-                self.log(f"{log_prefix} {name}: {len(missing)} used bead name(s) not mapped to gri: {preview}{suffix}")
+                self.log(f"{log_prefix} {self._dataset_title(name)}: {len(missing)} used bead name(s) not mapped to gri: {preview}{suffix}")
             if used_gri:
-                self.log(f"{log_prefix} {name}: using {len(used_gri)} metadata-marked used bead(s)")
+                self.log(f"{log_prefix} {self._dataset_title(name)}: using {len(used_gri)} metadata-marked used bead(s)")
                 return used_gri
         if used_gri_from_points:
-            self.log(f"{log_prefix} {name}: using {len(used_gri_from_points)} bead(s) marked used in points metadata")
+            self.log(f"{log_prefix} {self._dataset_title(name)}: using {len(used_gri_from_points)} bead(s) marked used in points metadata")
             return used_gri_from_points
         return None
 
@@ -192,7 +208,7 @@ class AlignmentSession:
             return arr
         mask = np.isin(np.asarray(arr["gri"], dtype=np.uint32), np.asarray(sorted(used_gri), dtype=np.uint32))
         filtered = arr[mask]
-        self.log(f"{log_prefix} {name}: filtered mbm points to {len(filtered)} row(s) from used bead metadata")
+        self.log(f"{log_prefix} {self._dataset_title(name)}: filtered mbm points to {len(filtered)} row(s) from used bead metadata")
         return filtered
 
 
@@ -250,7 +266,7 @@ class AlignmentSession:
         ref_name = selected[0]
         ref_mbm = self._aligned_mbm_points(ref_name)
         if ref_mbm is None:
-            raise ValueError(f"Could not find bead points (`grd/mbm/points`) for reference channel {ref_name}.")
+            raise ValueError(f"Could not find bead points (`grd/mbm/points`) for reference channel {self._dataset_title(ref_name)}.")
         ref_mbm_for_alignment = self._filter_mbm_points_to_used_beads(ref_name, ref_mbm)
 
         transforms: dict[str, dict] = {}
@@ -268,14 +284,15 @@ class AlignmentSession:
         for moving_name in selected[1:]:
             moving_mbm = self._aligned_mbm_points(moving_name)
             if moving_mbm is None:
-                raise ValueError(f"Could not find bead points (`grd/mbm/points`) for {moving_name}.")
+                raise ValueError(f"Could not find bead points (`grd/mbm/points`) for {self._dataset_title(moving_name)}.")
             moving_mbm_for_alignment = self._filter_mbm_points_to_used_beads(moving_name, moving_mbm)
             result = align_channels_from_arrays(
-                ref_name, ref_mbm_for_alignment, moving_name, moving_mbm_for_alignment,
+                self._dataset_title(ref_name), ref_mbm_for_alignment,
+                self._dataset_title(moving_name), moving_mbm_for_alignment,
                 transform_type=self._mbm_transform_type())
             transforms[moving_name] = {
-                "reference_channel": ref_name,
-                "moving_channel": moving_name,
+                "reference_channel": self._dataset_title(ref_name),
+                "moving_channel": self._dataset_title(moving_name),
                 "matrix_3x3": result.matrix_3x3.tolist(),
                 "matrix_4x4": result.matrix_4x4.tolist(),
                 "translation_nm": result.translation.tolist(),
@@ -287,7 +304,7 @@ class AlignmentSession:
             }
             used = [int(b) for b in result.bead_ids]
             self.log(
-                f"[viewer align] {moving_name} -> {ref_name}; used {len(used)} bead(s): "
+                f"[viewer align] {self._dataset_title(moving_name)} -> {self._dataset_title(ref_name)}; used {len(used)} bead(s): "
                 f"{self._format_bead_ids(used, gri_to_rid)}; "
                 f"translation_nm=({result.translation[0]:.3f}, {result.translation[1]:.3f}); "
                 f"rmse_xy_nm={result.rmse:.3f}"
@@ -312,7 +329,7 @@ class AlignmentSession:
             transforms[name] = self._viewer_transform_record(ref_name, name, matrix, method=method)
             t = matrix[:3, 3]
             self.log(
-                f"[viewer align] fallback {name} -> {ref_name}; method={method}; "
+                f"[viewer align] fallback {self._dataset_title(name)} -> {self._dataset_title(ref_name)}; method={method}; "
                 f"translation_nm=({t[0]:.3f}, {t[1]:.3f})"
             )
         return transforms
@@ -324,8 +341,8 @@ class AlignmentSession:
         matrix_3x3[:2, :2] = matrix[:2, :2]
         matrix_3x3[:2, 2] = matrix[:2, 3]
         return {
-            "reference_channel": ref_name,
-            "moving_channel": moving_name,
+            "reference_channel": self._dataset_title(ref_name),
+            "moving_channel": self._dataset_title(moving_name),
             "matrix_3x3": matrix_3x3.tolist(),
             "matrix_4x4": matrix.tolist(),
             "translation_nm": matrix[:2, 3].astype(float).tolist(),

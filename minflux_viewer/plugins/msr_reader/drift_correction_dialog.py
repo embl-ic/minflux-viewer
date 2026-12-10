@@ -53,7 +53,7 @@ class DriftCorrectionDialog(QDialog):
     so "Open in MINFLUX viewer" then loads the corrected coordinates.
     """
 
-    def __init__(self, entries: list[dict], gris, *, parent=None) -> None:
+    def __init__(self, entries: list[dict], gris, *, parent=None, apply_prepared=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Drift correction with selected beads")
         self.setMinimumSize(820, 560)
@@ -62,6 +62,7 @@ class DriftCorrectionDialog(QDialog):
         self._entries = list(entries or [])
         self._gris = sorted(int(g) for g in gris)
         self.applied: list[dict] = []
+        self._apply_prepared = apply_prepared
 
         root = QVBoxLayout(self)
         root.addWidget(self._intro_label())
@@ -111,6 +112,9 @@ class DriftCorrectionDialog(QDialog):
         page = QWidget()
         box = QVBoxLayout(page)
         points, mfx = entry.get("points"), entry.get("mfx")
+        if entry.get("preview_error"):
+            box.addWidget(self._problem_label(entry["preview_error"]))
+            return page, False
 
         usable = usable_bead_gris(points, self._gris)
         if not usable:
@@ -128,8 +132,12 @@ class DriftCorrectionDialog(QDialog):
             return page, False
 
         try:
-            times, drift_nm = drift_curve(points, usable)
-            beads = per_bead_curves(points, usable, times)
+            prepared = entry.get("preview")
+            if prepared is not None:
+                times, drift_nm, beads = prepared["times"], prepared["drift"], prepared["curves"]
+            else:
+                times, drift_nm = drift_curve(points, usable)
+                beads = per_bead_curves(points, usable, times)
         except DriftCorrectionError as exc:
             box.addWidget(self._problem_label(str(exc)))
             return page, False
@@ -161,6 +169,10 @@ class DriftCorrectionDialog(QDialog):
         already been corrected online, so this reports the *change*, not the
         total drift removed.
         """
+        if entry.get("preview_summary"):
+            label = QLabel(entry["preview_summary"])
+            label.setWordWrap(True)
+            return label
         ptp = np.ptp(drift_nm, axis=0)
         skipped = sorted(set(self._gris) - set(usable))
         try:
@@ -197,6 +209,9 @@ class DriftCorrectionDialog(QDialog):
         A dataset that cannot be corrected is skipped rather than aborting the
         rest — its tab already says why.
         """
+        if self._apply_prepared is not None:
+            self._apply_prepared()
+            return
         self.applied = []
         for entry in self._entries:
             points, mfx = entry.get("points"), entry.get("mfx")
@@ -209,6 +224,7 @@ class DriftCorrectionDialog(QDialog):
                 self.applied.append({"name": entry.get("name"), "error": str(exc)})
                 continue
             result["name"] = entry.get("name")
+            result["key"] = entry.get("key")
             self.applied.append(result)
         self.accept()
 

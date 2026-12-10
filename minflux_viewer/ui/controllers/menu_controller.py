@@ -1129,6 +1129,7 @@ def _refresh_plot_preferences(self: MainWindow) -> None:
         + list(self._msd_windows.values())
         + list(self._histogram_windows.values())
         + list(self._attr_windows.values())
+        + list(getattr(self, "_plugin_msr_reader_dialogs", []))
     )
     for win in windows:
         refresh = getattr(win, "refresh_preferences", None)

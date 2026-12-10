@@ -290,7 +290,7 @@ def _app(qapp):
 
 
 @pytest.mark.skipif(not SAMPLE.is_file(), reason="reference .msr not present")
-def test_dropping_our_msr_adds_the_datasets_and_records_it_as_recent(_app, tmp_path):
+def test_dropping_our_msr_adds_the_datasets_and_records_it_as_recent(_app, tmp_path, qtbot):
     """Exercises MainWindow, not just the loader.
 
     The loader-level tests all passed while the drop handler raised
@@ -322,6 +322,7 @@ def test_dropping_our_msr_adds_the_datasets_and_records_it_as_recent(_app, tmp_p
     state.prefs.setdefault("data", {}).update({"show_data_info": False,
                                                "show_render": False})
     win = MainWindow(state)
+    qtbot.addWidget(win)
     try:
         seen = []
         state.log_message.connect(lambda m, *_a: seen.append(m))
@@ -376,6 +377,7 @@ def test_a_plain_open_parses_once_and_routes_by_what_it_found(_app, tmp_path, mo
                                                "compute_local_density": False,
                                                "compute_loc_prec": False})
     win = MainWindow(state)
+    qtbot.addWidget(win)
     try:
         win._open_msr_dialog(str(ours))
         qtbot.waitUntil(lambda: len(state.datasets) == 1, timeout=30000)

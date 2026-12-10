@@ -176,9 +176,11 @@ class BeadsDriftDialog(QDialog):
 
     def __init__(self, datasets: list[dict], *, unchecked_gris=None, parent=None,
                  info_mode: bool = False, drift_correction=None,
-                 prefs: dict | None = None) -> None:
+                 prefs: dict | None = None, embedded=False, apply_selection=None) -> None:
         super().__init__(parent)
         self._info_mode = bool(info_mode)
+        self._embedded = embedded
+        self._initial_unchecked = set(unchecked_gris or ())
         self._prefs = prefs or {}
         # Callback(selected_gris) run by the "Drift correction..." button. The
         # dialog only knows the bead traces it plots; the owner holds the mfx
@@ -225,10 +227,12 @@ class BeadsDriftDialog(QDialog):
             "colored by time (blue → red). Positions are re-zeroed to each bead's "
             "median, so the plots show excursion, not stage position.",
         ) if self._info_mode else (
-            "Check bead drift and select beads for alignment; by default all common beads will be used.",
+            ("Inspect drift and choose the working bead subset; recorded-used defaults are shown above." if embedded else
+             "Check bead drift and select beads for alignment; by default all common beads will be used."),
             "Uncheck a bead to exclude it — the selection is linked across datasets by bead ID.",
             "Minimum matched beads: 2 (translational XYZ), 3 (also rigid XY + translational Z), 4 (full rigid XYZ).",
-            "When finished, click <b>Apply</b> to update the bead selection.",
+            ("Click <b>Use selected beads</b> to remember the subset; preview and apply corrections separately." if embedded else
+             "When finished, click <b>Apply</b> to update the bead selection."),
         )
         for line in lines:
             lbl = QLabel(line)
@@ -287,7 +291,14 @@ class BeadsDriftDialog(QDialog):
             apply_btn = buttons.addButton("Apply", QDialogButtonBox.ButtonRole.AcceptRole)
             apply_btn.setToolTip("Use the checked beads for alignment and close.")
             cancel_btn = buttons.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
-            apply_btn.clicked.connect(self.accept)
+            assert apply_btn is not None and cancel_btn is not None
+            if embedded:
+                self._drift_btn.hide()
+                apply_btn.setText("Use selected beads")
+                apply_btn.clicked.connect(lambda: apply_selection(self.unchecked_gris()) if apply_selection else None)
+                cancel_btn.hide()
+            else:
+                apply_btn.clicked.connect(self.accept)
             cancel_btn.clicked.connect(self.reject)
             root.addWidget(buttons)
 
@@ -445,7 +456,6 @@ class BeadsDriftDialog(QDialog):
                 plot.setBackground("w")
                 plot.setFixedHeight(_SUBPLOT_H)
                 plot.setMinimumWidth(_SUBPLOT_W)
-                plot.setMenuEnabled(True)
                 plot.showGrid(x=True, y=True, alpha=0.22)
                 for axis_name in ("left", "bottom"):
                     axis = plot.getPlotItem().getAxis(axis_name)
@@ -511,7 +521,7 @@ class BeadsDriftDialog(QDialog):
         unchecked) and reset every plot's view to its shared default range."""
         self._syncing = True
         for gri in self._gri_checked:
-            default = gri in self._common_gris
+            default = gri not in self._initial_unchecked if self._embedded else gri in self._common_gris
             self._gri_checked[gri] = default
             for cb in self._checkboxes.get(gri, []):
                 if cb.isChecked() != default:

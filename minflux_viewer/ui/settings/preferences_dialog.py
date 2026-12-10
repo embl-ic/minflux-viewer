@@ -454,6 +454,13 @@ class PreferencesDialog(QDialog):
         self._clear_history_btn.clicked.connect(self._open_recent_files_manager)
         form.addRow("Recent files", self._clear_history_btn)
 
+        self._msr_open_mode = QComboBox()
+        self._msr_open_mode.addItem("Open in MSR Reader", "reader")
+        self._msr_open_mode.addItem("Directly open in MINFLUX viewer", "direct")
+        self._msr_open_mode.setToolTip(
+            "Vendor MSRs open through this route. Saved viewer MSRs always restore their saved state.")
+        form.addRow("MSR file opening", self._msr_open_mode)
+
         self._keep_last_folder = QCheckBox("current data folder as the default folder")
         form.addRow("", self._keep_last_folder)
 
@@ -1216,6 +1223,19 @@ class PreferencesDialog(QDialog):
         msr_row.addStretch()
         root.addLayout(msr_row)
 
+        self._msr_omit_names = QCheckBox("omit long file name")
+        self._msr_omit_position = QComboBox()
+        for position in ("start", "end", "middle"):
+            self._msr_omit_position.addItem(position, position)
+        self._msr_omit_names.toggled.connect(self._msr_omit_position.setEnabled)
+        names_row = QHBoxLayout()
+        names_row.addSpacing(12)
+        names_row.addWidget(self._msr_omit_names)
+        names_row.addWidget(QLabel("on"))
+        names_row.addWidget(self._msr_omit_position)
+        names_row.addStretch()
+        root.addLayout(names_row)
+
         # Extension-layer groups. Each lives in its own module so that the
         # plugin-discovery and external-library work can add a Preferences
         # group without both editing this file. The seam is exactly the three
@@ -1473,6 +1493,7 @@ class PreferencesDialog(QDialog):
 
         # File
         self._files_in_history.setValue(int(f.get("num_file_history", 5)))
+        self._set_combo_data(self._msr_open_mode, f.get("msr_open_mode", "reader"))
         self._keep_last_folder.setChecked(bool(f.get("keep_last_folder", True)))
         self._confirm_overwrite.setChecked(bool(f.get("confirm_overwrite", True)))
         self._close_paraview.setChecked(bool(f.get("close_paraview_on_exit", True)))
@@ -1608,6 +1629,9 @@ class PreferencesDialog(QDialog):
         # Plugin
         self._paraview_edit.setText(f.get("paraview_path", ""))
         self._msr_remember.setChecked(bool(g.get("msr_remember_last", True)))
+        self._msr_omit_names.setChecked(bool(g.get("msr_omit_long_file_names", True)))
+        self._set_combo_data(self._msr_omit_position, g.get("msr_file_name_omit_position", "end"))
+        self._msr_omit_position.setEnabled(self._msr_omit_names.isChecked())
         self._plugin_paths_group.load(self._draft)
         self._python_packages_group.load(self._draft)
 
@@ -1687,6 +1711,7 @@ class PreferencesDialog(QDialog):
 
         # File
         f["num_file_history"] = int(self._files_in_history.value())
+        f["msr_open_mode"] = self._msr_open_mode.currentData()
         f["keep_last_folder"] = bool(self._keep_last_folder.isChecked())
         f["confirm_overwrite"] = bool(self._confirm_overwrite.isChecked())
         f["close_paraview_on_exit"] = bool(self._close_paraview.isChecked())
@@ -1810,6 +1835,8 @@ class PreferencesDialog(QDialog):
         # Plugin
         f["paraview_path"] = self._paraview_edit.text().strip()
         g["msr_remember_last"] = bool(self._msr_remember.isChecked())
+        g["msr_omit_long_file_names"] = self._msr_omit_names.isChecked()
+        g["msr_file_name_omit_position"] = self._msr_omit_position.currentData()
         self._plugin_paths_group.save(self._draft)
         self._python_packages_group.save(self._draft)
 

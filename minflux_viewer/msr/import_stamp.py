@@ -10,7 +10,7 @@ Qt-free, so it can run on either path.
 
 from __future__ import annotations
 
-from pathlib import Path
+from .entry_identity import entry_label, stamp_source
 
 __all__ = ["stamp_msr_dataset"]
 
@@ -24,11 +24,7 @@ def stamp_msr_dataset(ds, *, entry: dict, msr_path, key: str,
     here is provenance or a small array; the bulky source store is deliberately
     not retained (it is hundreds of MB).
     """
-    msr_path = Path(msr_path)
-    ds.metadata["msr_source_path"] = str(msr_path)
-    ds.metadata["msr_dataset_key"] = key
-    ds.metadata["msr_dataset_name"] = key
-    ds.metadata["msr_dataset_did"] = str(entry.get("did") or "")
+    stamp_source(ds, entry=entry, msr_path=msr_path, key=key)
 
     source_format = entry.get("source_format")
     if source_format:
@@ -71,7 +67,7 @@ def stamp_msr_dataset(ds, *, entry: dict, msr_path, key: str,
                     (read_zarr_attrs(zroot, "grd/mbm/points") or {}).get("points_by_gri") or {})
         except (OSError, AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
             if log is not None:
-                log(f"[warn] '{key}': native metadata could not be read: {exc}")
+                log(f"[warn] '{entry_label(entry)}': native metadata could not be read: {exc}")
 
     if mbm_points is not None:
         from ..core.dataset import AttributeComponent

@@ -1,7 +1,7 @@
 """Dataset Manager — the single-row context menu and file-drop-on-a-row.
 
-Right-clicking one row offers per-dataset actions (reset / save / close /
-duplicate, then its MBM beads and image series, then confocal mapping), with the
+Right-clicking one row offers inspection actions first, then dataset actions
+(reset / save / close / duplicate) and confocal mapping, with the
 source-dependent entries greyed out rather than hidden.
 
 Dropping a file **on a row** applies it to that dataset — a different verb from
@@ -128,14 +128,14 @@ def _menu_entries(mgr, monkeypatch, row):
     return labels
 
 
-def test_single_row_menu_has_the_four_sections(manager, monkeypatch):
+def test_single_row_menu_has_source_reader_and_existing_action_sections(manager, monkeypatch):
     mgr, _win = manager
     mgr._table.selectRow(0)
 
     assert _menu_entries(mgr, monkeypatch, 0) == [
+        "View in MSR Reader", "View acquisition sequence…", "View mbm info…", "View image series…", "---",
         "Open file location",
         "---", "Reset", "Save as…", "Close", "Duplicate",
-        "---", "View mbm info…", "View acquisition sequence…", "View image series",
         "---", "Map confocal signal…",
     ]
 
@@ -156,8 +156,8 @@ def test_source_dependent_entries_are_disabled_not_hidden(manager, monkeypatch):
 
     # A simulated dataset has no file behind it either, and no recorded sequence.
     assert disabled == [
+        "View in MSR Reader", "View acquisition sequence…", "View mbm info…", "View image series…",
         "Open file location",
-        "View mbm info…", "View acquisition sequence…", "View image series",
         "Map confocal signal…",
     ]
 
@@ -165,7 +165,7 @@ def test_source_dependent_entries_are_disabled_not_hidden(manager, monkeypatch):
 def test_open_file_location_is_offered_only_with_a_file_on_disk(
     manager, monkeypatch, tmp_path
 ):
-    """The first entry reveals the dataset's file, and greys out without one."""
+    """The location entry reveals the dataset's file, and greys out without one."""
     from minflux_viewer.core.dataset import dataset_source_file
 
     mgr, win = manager
@@ -192,8 +192,8 @@ def test_open_file_location_is_offered_only_with_a_file_on_disk(
     pos = mgr._table.visualRect(mgr._table.model().index(0, 1)).center()
     mgr._show_context_menu(pos)
 
-    entry = captured[0].actions()[0]
-    assert entry.text() == "Open file location"      # the top item
+    assert captured[0].actions()[0].text() == "View in MSR Reader"
+    entry = next(action for action in captured[0].actions() if action.text() == "Open file location")
     assert entry.isEnabled() and entry.toolTip() == str(source)
     assert revealed == [str(source)]
 

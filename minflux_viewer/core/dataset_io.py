@@ -47,9 +47,9 @@ def load_dataset(path: str | Path, *, apply_sidecar: bool = False) -> MinfluxDat
         import json
 
         from .loader_metadata_recipe import apply_metadata_recipe
-        from .save import is_metadata_json_payload, metadata_sidecar_path
+        from .save import existing_metadata_sidecar_path, is_metadata_json_payload
 
-        sidecar = metadata_sidecar_path(source)
+        sidecar = existing_metadata_sidecar_path(source)
         if sidecar.exists():
             # An explicit request is not speculative format detection: a bad
             # or unreadable recipe must not be silently treated as absent.
@@ -119,7 +119,7 @@ def save_dataset(dataset: MinfluxDataset, path: str | Path, *, fmt: str = "npy",
     capture a snapshot first; a worker must not pass a live viewer dataset.
     No external images or overlay siblings are implicitly collected.
     """
-    from .save import metadata_sidecar_path, save_processed
+    from .save import _validate_shared_recipe, metadata_sidecar_path, save_processed
 
     validate_save_options(fmt, content, filter_mode)
     target = formats.normalize_path(fmt, path).absolute()
@@ -132,6 +132,7 @@ def save_dataset(dataset: MinfluxDataset, path: str | Path, *, fmt: str = "npy",
                                   content=content, filter_mode=filter_mode, include=include)
     sidecar = metadata_sidecar_path(target)
     with file_transaction([target, sidecar], overwrite=False) as staged:
+        _validate_shared_recipe(dataset, target, content, filter_mode=filter_mode)
         save_processed(dataset, data_path=staged[target], fmt=fmt, content=content,
                        filter_mode=filter_mode, include=include)
     return [target, sidecar]

@@ -8,6 +8,26 @@ from pathlib import Path
 
 import numpy as np
 
+from .entry_identity import (
+    corrected_mbm_metadata,
+    dataset_items,
+    entry_component,
+    entry_label,
+    entry_selection,
+    entry_title,
+    stamp_source,
+)
+from .session import state_namespace_for
+
+
+def _entry_state(parsed, state):
+    return state_namespace_for({
+        **(parsed or {}),
+        "mfx_map": getattr(state, "mfx_map", {}),
+        "mbm_map": getattr(state, "mbm_map", {}),
+        "mbm_meta_map": getattr(state, "mbm_meta_map", {}),
+    })
+
 _FILENAME_FORBIDDEN = set('<>:"/\\|?*') | {chr(c) for c in range(32)}
 
 
@@ -56,11 +76,12 @@ def unique_export_stem(key: str, used: set[str], log=None) -> str:
     largest one.  Disambiguating with a numeric suffix keeps all of the data.
     """
     base = safe_export_stem(key)
-    if base not in used:
+    folded = {name.casefold() for name in used}
+    if base.casefold() not in folded:
         used.add(base)
         return base
     index = 2
-    while f"{base}_{index}" in used:
+    while f"{base}_{index}".casefold() in folded:
         index += 1
     stem = f"{base}_{index}"
     used.add(stem)
@@ -163,8 +184,25 @@ def select_image_series(series: list[dict], *, names=None, indices=None) -> list
     return [s for s in series if int(s.get("raw_index", -1)) in wanted]
 
 
+def _image_export_targets(out_dir, series, used=None):
+    used = set() if used is None else used
+    result = []
+    for entry in series:
+        raw = int(entry.get("raw_index", -1))
+        base = image_export_stem(str(entry.get("name") or f"image_{raw}"))
+        stem = base
+        suffix = 1
+        while stem.casefold() in {value.casefold() for value in used}:
+            stem = f"{base}_{raw}" if suffix == 1 else f"{base}_{raw}_{suffix}"
+            suffix += 1
+        used.add(stem)
+        result.append((entry, Path(out_dir) / f"{stem}.tif"))
+    return result
+
+
 def export_image_series(out_dir: str, msr_path: str, series: list[dict],
-                        log=None, used: set[str] | None = None) -> None:
+                        log=None, used: set[str] | None = None, *,
+                        on_conflict: str = "error") -> list[dict]:
     """Write each selected OBF image series as an OME-TIFF beside the datasets.
 
     Images go out through the shared writer in ``core/tiff_export.py`` — the
@@ -177,24 +215,35 @@ def export_image_series(out_dir: str, msr_path: str, series: list[dict],
     caller owns it so a series-at-a-time loop (which is what gives the batch a
     per-image progress tick) still detects duplicate ``.msr`` labels.
     """
+    if on_conflict not in EXPORT_CONFLICT_MODES:
+        raise ValueError(f"Unsupported export conflict mode: {on_conflict!r}")
     if not msr_path or not series:
-        return
+        return []
+    from minflux_viewer.core.file_transactions import destination_locks, file_transaction
     from minflux_viewer.core.obf_image_source import ObfImageSource
     from minflux_viewer.core.tiff_export import export_image_series_to_tiff
 
-    used = set() if used is None else used
-    for entry in series:
+    outcomes = []
+    for entry, target in _image_export_targets(out_dir, series, used):
         raw_index = int(entry.get("raw_index", -1))
-        stem = image_export_stem(str(entry.get("name") or f"image_{raw_index}"))
-        # Two OBF stacks can carry the same label; keep both addressable.
-        if stem in used:
-            stem = f"{stem}_{raw_index}"
-        used.add(stem)
-        target = Path(out_dir) / f"{stem}.tif"
         source = None
         try:
-            source = ObfImageSource(msr_path, raw_stack_index=raw_index)
-            result = export_image_series_to_tiff(source, target)
+            with destination_locks([target]):
+                if target.is_symlink():
+                    raise FileExistsError(target)
+                if target.exists() and on_conflict == "skip":
+                    if not target.is_file():
+                        raise IsADirectoryError(target)
+                    outcomes.append({"raw_index": raw_index, "path": str(target), "status": "skipped"})
+                    if log is not None:
+                        log(f"[tif] skip existing {target}")
+                    continue
+                with file_transaction([target], overwrite=on_conflict == "overwrite") as staged:
+                    source = ObfImageSource(msr_path, raw_stack_index=raw_index)
+                    result = export_image_series_to_tiff(source, staged[target])
+                    source.close()
+                    source = None
+            outcomes.append({"raw_index": raw_index, "path": str(target), "status": "written"})
             if log is not None:
                 log(f"[tif] wrote {target} "
                     f"({result.axes} {'x'.join(str(v) for v in result.shape)}, "
@@ -207,16 +256,16 @@ def export_image_series(out_dir: str, msr_path: str, series: list[dict],
         finally:
             if source is not None:
                 source.close()
+    return outcomes
 
 
 EXPORT_CONFLICT_MODES = ("error", "overwrite", "skip")
 
 
 def _export_entries(parsed, msr_state):
-    """The (display name, entry) pairs one export will write, in order."""
+    """The (source key, entry) pairs one export will write, in order."""
     if (parsed or {}).get("mode") == "modern":
-        return [((ds.get("display_name") or ds.get("did") or "dataset"), ds)
-                for ds in (parsed or {}).get("datasets") or []]
+        return dataset_items(parsed)
     keys = (getattr(msr_state, "mfx_map", {}).keys()
             | getattr(msr_state, "mbm_map", {}).keys())
     return [(key, None) for key in sorted(keys)] or [("legacy", None)]
@@ -239,23 +288,40 @@ def _entry_row_count(entry, msr_state, key: str) -> int:
         return 0
 
 
+def _prepare_export_member(parsed, key, entry, mfx, mbm, mbm_meta, out_dir):
+    from minflux_viewer.msr.export import canonical_dataset
+
+    member = canonical_dataset(mfx, name=entry_title(parsed, key, entry), folder=str(out_dir),
+                               mbm=mbm, mbm_meta=mbm_meta, source_zarr=(entry or {}).get("zroot"),
+                               materialize=False)
+    stamp_source(member, entry=entry or {}, msr_path=parsed.get("msr") or "", key=key)
+    return member
+
+
 def existing_export_targets(parsed, msr_state, out_dir: str, formats: list[str], *,
-                            field_selection=None) -> list[Path]:
+                            field_selection=None, image_indices=frozenset(),
+                            image_names=None) -> list[Path]:
     """Planned outputs of this export that already exist on disk.
 
     Used to ask before writing. The writers refuse to clobber regardless, so
     this only decides whether the question is worth asking -- it never decides
     whether the data is safe.
     """
+    from minflux_viewer.core.save import compatible_shared_recipe, metadata_sidecar_path
     from minflux_viewer.msr.export import _planned_paths
 
+    msr_state = _entry_state(parsed, msr_state)
     out = Path(out_dir)
     formats_lower = {str(fmt).lower().lstrip(".") for fmt in formats}
     other = [fmt for fmt in formats if str(fmt).lower().lstrip(".") != "zarr"]
     selection = field_selection or {}
     found: list[Path] = []
 
-    if "zarr" in formats_lower:
+    embeds_images = "zarr" in formats_lower and any(
+        entry_selection(parsed, key, entry, selection).get("checked", True)
+        and getattr(msr_state, "mfx_map", {}).get(key) is not None
+        for key, entry in _export_entries(parsed, msr_state))
+    if embeds_images:
         stem = safe_export_stem(Path(str((parsed or {}).get("msr") or "acquisition")).stem)
         target = out / f"{stem}.zarr"
         if target.exists():
@@ -264,16 +330,29 @@ def existing_export_targets(parsed, msr_state, out_dir: str, formats: list[str],
     if other:
         used: set[str] = set()
         for key, entry in _export_entries(parsed, msr_state):
-            if not selection.get(key, {"checked": True}).get("checked", True):
+            if not entry_selection(parsed, key, entry, selection).get("checked", True):
                 continue
             has_mfx = ((entry or {}).get("_mfx") is not None
                        or getattr(msr_state, "mfx_map", {}).get(key) is not None)
             has_mbm = ((entry or {}).get("_mbm") is not None
                        or getattr(msr_state, "mbm_map", {}).get(key) is not None)
-            stem = unique_export_stem(key, used, lambda _m: None)
-            found.extend(path for path in _planned_paths(
-                out, stem, other, has_mfx=has_mfx, has_mbm=has_mbm)
-                if path.exists())
+            stem = unique_export_stem(entry_label(entry) if entry else key, used, lambda _m: None)
+            planned = _planned_paths(out, stem, other, has_mfx=has_mfx, has_mbm=has_mbm)
+            recipe = metadata_sidecar_path(out / f"{stem}_mfx.npy")
+            shared = False
+            if has_mfx and recipe in planned and recipe.exists():
+                sel = entry_selection(parsed, key, entry, selection)
+                mfx = subset_struct_fields(entry_component(parsed, key, entry, "_mfx", msr_state.mfx_map), sel.get("mfx"))
+                mbm = subset_struct_fields(entry_component(parsed, key, entry, "_mbm", msr_state.mbm_map), sel.get("mbm"))
+                meta = entry_component(parsed, key, entry, "_mbm_meta", getattr(msr_state, "mbm_meta_map", {}))
+                if mfx is not None:
+                    member = _prepare_export_member(parsed, key, entry, mfx, mbm,
+                                                    corrected_mbm_metadata(entry, meta) if entry else meta, out)
+                    shared = compatible_shared_recipe(member, out / f"{stem}_mfx.npy")
+            found.extend(path for path in planned if path.exists() and not (path == recipe and shared))
+    if not embeds_images:
+        images = select_image_series(image_series_of(parsed), names=image_names, indices=image_indices)
+        found.extend(target for _, target in _image_export_targets(out, images) if target.exists())
     return found
 
 
@@ -281,7 +360,8 @@ def export_parsed_result(parsed, msr_state, out_dir: str, formats: list[str], *,
                          mfx_sel_global=None, mbm_sel_global=None,
                          image_names=None, image_indices=None,
                          field_selection=None, log=None, progress=None,
-                         on_conflict: str = "error") -> None:
+                         on_conflict: str = "error", outcomes=None,
+                         check_cancelled=None) -> list[dict]:
     """Write every selected dataset and image series of one parsed ``.msr``.
 
     Free of Qt and of dialog state so the batch runner can call it from a
@@ -295,11 +375,11 @@ def export_parsed_result(parsed, msr_state, out_dir: str, formats: list[str], *,
     ``label`` names what has just been written, for the progress line.
     """
     os.makedirs(out_dir, exist_ok=True)
+    outcomes = [] if outcomes is None else outcomes
     _log = log if log is not None else (lambda _m: None)
 
     from minflux_viewer.msr.export import (
         IMAGE_WORK_WEIGHT,
-        canonical_dataset,
         dataset_prepare_weight,
         dataset_work_weight,
         export_arrays,
@@ -317,7 +397,10 @@ def export_parsed_result(parsed, msr_state, out_dir: str, formats: list[str], *,
         raise ValueError(f"Unsupported export conflict mode: {on_conflict!r}")
     overwrite_existing = on_conflict == "overwrite"
     skip_existing = on_conflict == "skip"
+    msr_state = _entry_state(parsed, msr_state)
     entries = _export_entries(parsed, msr_state)
+    titles = {key: entry_title(parsed, key, entry) if entry else key
+              for key, entry in entries}
 
     images = select_image_series(image_series_of(parsed, _log),
                                  names=image_names, indices=image_indices)
@@ -350,161 +433,206 @@ def export_parsed_result(parsed, msr_state, out_dir: str, formats: list[str], *,
 
     def _tick_dataset(key: str) -> None:
         """The whole remaining budget of one dataset (skipped or finished)."""
-        _advance(dataset_work_weight(rows_by_key.get(key, 0), other_formats), key)
+        _advance(dataset_work_weight(rows_by_key.get(key, 0), other_formats), titles[key])
 
-    zarr_members = []
     selection = field_selection or {}
-    for key, entry in entries:
-        mfx_arr = (entry or {}).get("_mfx")
-        mbm_arr = (entry or {}).get("_mbm")
-        if mfx_arr is None:
-            mfx_arr = getattr(msr_state, "mfx_map", {}).get(key)
-        if mbm_arr is None:
-            mbm_arr = getattr(msr_state, "mbm_map", {}).get(key)
-        if mfx_sel_global is not None or mbm_sel_global is not None:
-            mfx_sel, mbm_sel = mfx_sel_global, mbm_sel_global
-        else:
-            sel = selection.get(key, {"checked": True, "mfx": None, "mbm": None})
-            if not sel.get("checked", True):
-                _log(f"[export] skip dataset '{key}' (unchecked).")
-                _tick_dataset(key)
-                continue
-            mfx_sel = sel.get("mfx")
-            mbm_sel = sel.get("mbm")
-        mfx_sub = subset_struct_fields(mfx_arr, mfx_sel)
-        mbm_sub = subset_struct_fields(mbm_arr, mbm_sel)
-        if mfx_sub is None and mbm_sub is None:
-            _log(f"[export] skip dataset '{key}' (no selected data).")
-            _tick_dataset(key)
-            continue
 
-        stem = unique_export_stem(key, used_names, _log)
-        kept = (list(getattr(getattr(mfx_sub, "dtype", None), "names", []) or [])
-                if mfx_sel is not None else "all")
-        _log(f"[export] '{key}': mfx fields = "
-             f"{', '.join(kept) if isinstance(kept, list) else kept}")
-        export_kwargs = {
-            "log": _log,
-            "mbm_meta": getattr(msr_state, "mbm_meta_map", {}).get(key),
-            "overwrite": overwrite_existing,
-        }
-        source_zarr = (entry or {}).get("zroot")
-        if zarr_requested:
-            if mfx_sub is None:
-                raise ValueError(
-                    f"Dataset '{key}' has no selected MFX data for the Zarr project."
-                )
-            member = canonical_dataset(
-                mfx_sub,
-                name=key,
-                folder=str(out_dir),
-                mbm=mbm_sub,
-                mbm_meta=export_kwargs["mbm_meta"],
-                source_zarr=source_zarr,
-            )
-            member.metadata["msr_source_path"] = str(parsed.get("msr") or "")
-            member.metadata["msr_dataset_key"] = key
-            member.metadata["msr_dataset_name"] = key
-            member.metadata["msr_dataset_did"] = str((entry or {}).get("did") or "")
-            zarr_members.append(member)
-        if other_formats:
-            if skip_existing:
-                from minflux_viewer.msr.export import _planned_paths
+    def _has_selected_data(key, entry):
+        sel = entry_selection(parsed, key, entry, selection)
+        if not sel.get("checked", True):
+            return False
+        for component, override in (("mfx", mfx_sel_global), ("mbm", mbm_sel_global)):
+            fields = override if (mfx_sel_global is not None or mbm_sel_global is not None) else sel.get(component)
+            data = (entry or {}).get(f"_{component}")
+            if data is None:
+                data = getattr(msr_state, f"{component}_map", {}).get(key)
+            if subset_struct_fields(data, fields) is not None:
+                return True
+        return False
 
-                planned = _planned_paths(
-                    Path(out_dir), stem, other_formats,
-                    has_mfx=mfx_sub is not None, has_mbm=mbm_sub is not None)
-                if planned and all(path.exists() for path in planned):
-                    _log(f"[export] skip '{key}': outputs already exist.")
-                    _tick_dataset(key)
-                    continue
-            rows = rows_by_key.get(key, 0)
-            export_arrays(
-                out_dir, stem, other_formats, mfx_sub, mbm_sub,
-                on_prepared=lambda _key=key, _rows=rows: _advance(
-                    dataset_prepare_weight(_rows), _key),
-                on_format=lambda fmt, _key=key, _rows=rows: _advance(
-                    format_work_weight(fmt) * max(_rows, 0) / _WORK_ROWS_UNIT,
-                    f"{_key} · {fmt}"),
-                **export_kwargs)
-        else:
-            _tick_dataset(key)
+    selected_entries = [(key, entry) for key, entry in entries
+                        if _has_selected_data(key, entry)]
+    member_count = len(selected_entries)
+    reference = titles[selected_entries[0][0]] if selected_entries else ""
 
-    if zarr_requested and zarr_members:
-        from minflux_viewer.core.minflux_zarr import write_minflux_zarr, write_minflux_zarr_project
+    def _overlay_member(member, position):
+        if member_count < 2:
+            return
         from minflux_viewer.core.overlay import overlay_color_cycle
 
-        if len(zarr_members) > 1:
-            group_id = f"msr-export:{Path(str(parsed.get('msr') or '')).resolve()}"
-            colors = overlay_color_cycle(None)
-            reference = zarr_members[0].name
-            for position, member in enumerate(zarr_members):
-                transform = {
-                    "method": "unregistered identity (MSR export)",
-                    "reference_channel": reference,
-                    "moving_channel": member.name,
-                    "matrix_4x4": [
-                        [1.0, 0.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0, 0.0],
-                        [0.0, 0.0, 0.0, 1.0],
-                    ],
-                    "matrix_3x3": [
-                        [1.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0],
-                        [0.0, 0.0, 1.0],
-                    ],
-                    "translation_nm": [0.0, 0.0],
-                    "z_translation_nm": 0.0,
-                    "matched_bead_count": 0,
-                }
-                member.state.update({
-                    "overlay_id": group_id,
-                    "render_group_id": group_id,
-                    "overlay_index": 1,
-                    "overlay_order": position + 1,
-                    "overlay_lut": colors[position % len(colors)],
-                    "render_channel_lut": colors[position % len(colors)],
-                    "overlay_transform": transform,
-                    "render_transform_2d": transform,
-                })
-                member.metadata["overlay_id"] = group_id
-                member.metadata["overlay_transform"] = transform
-                member.metadata["render_transform_2d"] = transform
+        group_id = f"msr-export:{Path(str(parsed.get('msr') or '')).resolve()}"
+        colors = overlay_color_cycle(None)
+        transform = {
+            "method": "unregistered identity (MSR export)",
+            "reference_channel": reference, "moving_channel": member.name,
+            "matrix_4x4": np.eye(4).tolist(), "matrix_3x3": np.eye(3).tolist(),
+            "translation_nm": [0.0, 0.0], "z_translation_nm": 0.0,
+            "matched_bead_count": 0,
+        }
+        member.state.update({
+            "overlay_id": group_id, "render_group_id": group_id,
+            "overlay_index": 1, "overlay_order": position + 1,
+            "overlay_lut": colors[position % len(colors)],
+            "render_channel_lut": colors[position % len(colors)],
+            "overlay_transform": transform, "render_transform_2d": transform,
+        })
+        member.metadata.update(overlay_id=group_id, overlay_transform=transform,
+                               render_transform_2d=transform)
+
+    def _members():
+        position = 0
+        for key, entry in entries:
+            if check_cancelled is not None:
+                check_cancelled()
+            title = titles[key]
+            mfx_arr = (entry or {}).get("_mfx")
+            mbm_arr = (entry or {}).get("_mbm")
+            if mfx_arr is None:
+                mfx_arr = getattr(msr_state, "mfx_map", {}).get(key)
+            if mbm_arr is None:
+                mbm_arr = getattr(msr_state, "mbm_map", {}).get(key)
+            sel = entry_selection(parsed, key, entry, selection)
+            if not sel.get("checked", True):
+                _log(f"[export] skip dataset '{title}' (unchecked).")
+                _tick_dataset(key)
+                continue
+            if mfx_sel_global is not None or mbm_sel_global is not None:
+                mfx_sel, mbm_sel = mfx_sel_global, mbm_sel_global
+            else:
+                mfx_sel = sel.get("mfx")
+                mbm_sel = sel.get("mbm")
+            mfx_sub = subset_struct_fields(mfx_arr, mfx_sel)
+            mbm_sub = subset_struct_fields(mbm_arr, mbm_sel)
+            if mfx_sub is None and mbm_sub is None:
+                _log(f"[export] skip dataset '{title}' (no selected data).")
+                _tick_dataset(key)
+                continue
+
+            label = entry_label(entry) if entry else key
+            stem = unique_export_stem(label, used_names, _log)
+            kept = (list(getattr(getattr(mfx_sub, "dtype", None), "names", []) or [])
+                    if mfx_sel is not None else "all")
+            _log(f"[export] '{title}': mfx fields = "
+                 f"{', '.join(kept) if isinstance(kept, list) else kept}")
+            export_kwargs = {
+                "log": _log,
+                "mbm_meta": (entry_component(parsed, key, entry, "_mbm_meta",
+                                             getattr(msr_state, "mbm_meta_map", {}))
+                             if entry else getattr(msr_state, "mbm_meta_map", {}).get(key)),
+                "overwrite": overwrite_existing,
+                "preserve_recipe": skip_existing,
+            }
+            if entry:
+                export_kwargs["mbm_meta"] = corrected_mbm_metadata(entry, export_kwargs["mbm_meta"])
+            source_zarr = (entry or {}).get("zroot")
+            if zarr_requested and mfx_sub is None:
+                raise ValueError(f"Dataset '{title}' has no selected MFX data for the Zarr project.")
+            member = None
+            if mfx_sub is not None:
+                member = _prepare_export_member(parsed, key, entry, mfx_sub, mbm_sub,
+                                                export_kwargs["mbm_meta"], out_dir)
+            if other_formats:
+                if skip_existing:
+                    from minflux_viewer.msr.export import _planned_paths
+
+                    planned = _planned_paths(
+                        Path(out_dir), stem, other_formats,
+                        has_mfx=mfx_sub is not None, has_mbm=mbm_sub is not None)
+                    if planned and all(path.exists() for path in planned):
+                        outcomes.extend({"path": str(path), "status": "skipped"} for path in planned)
+                        _log(f"[export] skip '{title}': outputs already exist.")
+                        _tick_dataset(key)
+                        if zarr_requested:
+                            _overlay_member(member, position)
+                            position += 1
+                            yield member
+                        del member
+                        continue
+                rows = rows_by_key.get(key, 0)
+                export_arrays(
+                    out_dir, stem, other_formats, mfx_sub, mbm_sub,
+                    on_prepared=lambda _key=key, _rows=rows: _advance(
+                        dataset_prepare_weight(_rows), titles[_key]),
+                    on_format=lambda fmt, _key=key, _rows=rows: _advance(
+                        format_work_weight(fmt) * max(_rows, 0) / _WORK_ROWS_UNIT,
+                        f"{titles[_key]} · {fmt}"),
+                    on_format_start=lambda fmt, _key=key: progress(
+                        done, total, f"Writing {titles[_key]} · {fmt}") if progress is not None else None,
+                    on_output=lambda paths: outcomes.extend(
+                        {"path": path, "status": "written"} for path in paths),
+                    on_shared=lambda paths: outcomes.extend(
+                        {"path": path, "status": "shared"} for path in paths),
+                    check_cancelled=check_cancelled,
+                    prepared_dataset=member, source_zarr=source_zarr, **export_kwargs)
+            else:
+                _tick_dataset(key)
+
+            if zarr_requested:
+                _overlay_member(member, position)
+                position += 1
+                yield member
+            del member
+
+    if zarr_requested and selected_entries:
+        if check_cancelled is not None:
+            check_cancelled()
+        from minflux_viewer.core.minflux_zarr import write_minflux_zarr, write_minflux_zarr_project
+
         source_path = Path(str(parsed.get("msr") or "MINFLUX_acquisition.msr"))
         target = Path(out_dir) / f"{safe_export_stem(source_path.stem)}.zarr"
         image_specs = [{**entry, "msr_path": str(source_path)} for entry in images]
         if skip_existing and target.exists():
             _log(f"[zarr] skip {target}: already exists.")
-        elif len(zarr_members) > 1:
+            # Flat formats remain independent of skipping an existing store.
+            for _member in _members():
+                pass
+            outcome = "skipped"
+        elif member_count > 1:
             write_minflux_zarr_project(
-                zarr_members, target, overwrite=overwrite_existing,
+                _members(), target, overwrite=overwrite_existing,
                 image_specs=image_specs, name=source_path.stem,
             )
+            outcome = "written"
         else:
-            write_minflux_zarr(
-                zarr_members[0], target, overwrite=overwrite_existing,
-                image_specs=image_specs,
-            )
+            iterator = _members()
+            try:
+                member = next(iterator)
+                write_minflux_zarr(member, target, overwrite=overwrite_existing,
+                                   image_specs=image_specs)
+                del member
+                if next(iterator, None) is not None:
+                    raise ValueError("Unexpected extra dataset in a single-dataset export.")
+            finally:
+                iterator.close()
+            outcome = "written"
+        outcomes.append({"path": str(target), "status": outcome})
         _log(
-            f"[zarr] wrote {target} ({len(zarr_members)} dataset(s), "
+            f"[zarr] wrote {target} ({member_count} dataset(s), "
             f"{len(images)} embedded image(s))"
         )
         # One store carried every member and every embedded image, so their
         # whole remaining budget is spent here.
         _advance(sum(zarr_weight.values()) + IMAGE_WORK_WEIGHT * len(images),
                  target.name)
-    elif images:
+    else:
+        for _member in _members():
+            pass
+    if images and not (zarr_requested and selected_entries):
         # ASCII only: the dialog's log() falls back to print(), which raises on
         # a cp1252 console.
         _log(f"[export] {len(images)} image series -> OME-TIFF")
         used_image_stems: set[str] = set()
         for entry in images:
-            export_image_series(out_dir, parsed.get("msr"), [entry], _log,
-                                used=used_image_stems)
+            if check_cancelled is not None:
+                check_cancelled()
+            if progress is not None:
+                progress(done, total, f"Writing image {(entry or {}).get('name') or 'image'}")
+            outcomes.extend(export_image_series(out_dir, parsed.get("msr"), [entry], _log,
+                                                used=used_image_stems, on_conflict=on_conflict))
             _advance(IMAGE_WORK_WEIGHT, str((entry or {}).get("name") or "image"))
 
     # Anything the branches above did not reach (a Zarr export whose members all
     # dropped out, for instance) still has to leave the reading at 100 %.
     if progress is not None and done < total - 1e-9:
         _advance(total - done)
+    return outcomes

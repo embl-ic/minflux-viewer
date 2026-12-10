@@ -519,10 +519,12 @@ class TiffViewerWindow(QWidget):
         except Exception:
             shape = tuple(self._source.metadata.shape)
             values = int(np.prod(shape[-2:])) * z_count if len(shape) >= 2 else z_count
-        # The first read of a single plane stays on this thread so the window
-        # opens with an image; a large read -- the whole-Z projection a stack
-        # now opens with included -- goes to the background either way.
-        if values >= _BACKGROUND_PLANE_VALUES and (self._initial_plane_loaded or z_count > 1):
+        # An OBF plane may decode a complete compressed stack. Keep even its
+        # first small-looking plane off the widget thread.
+        from minflux_viewer.core.obf_image_source import ObfImageSource
+        if isinstance(self._source, ObfImageSource) or (
+            values >= _BACKGROUND_PLANE_VALUES and (self._initial_plane_loaded or z_count > 1)
+        ):
             self._initial_plane_loaded = True
             self._start_plane_load(request)
             return

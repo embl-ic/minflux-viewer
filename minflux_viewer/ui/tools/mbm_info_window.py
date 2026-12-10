@@ -32,17 +32,24 @@ from minflux_viewer.plugins.msr_reader.beads_drift import (
 )
 
 
-def dataset_loc_bounds_nm(ds):
+def dataset_loc_bounds_nm(ds, *, acquisition_frame=False):
     """``(min_xyz, max_xyz)`` of the dataset's localizations in nm, or ``None``.
 
     Drawn as the "data region" box the beads are shown against.  Uses the
-    displayed coordinate view (``loc_nm``), so the box matches what the render
-    view shows for the same dataset.
+    displayed coordinate view by default. ``acquisition_frame`` uses the
+    untransformed recorded metre columns, matching the native beads and ROIs.
     """
     import numpy as np
 
     try:
-        loc = coordinate_view(ds)
+        if acquisition_frame:
+            x, y = ds.attr.get("loc_x"), ds.attr.get("loc_y")
+            if x is None or y is None:
+                return None
+            z = ds.attr.get("loc_z")
+            loc = np.column_stack([x, y, z if z is not None else np.zeros(len(x))]) * 1e9
+        else:
+            loc = coordinate_view(ds)
     except Exception:
         return None
     if loc.ndim != 2 or loc.shape[0] == 0:
@@ -68,12 +75,13 @@ class MbmInfoWindow(QWidget):
     PREFERRED_SIZE = (1150, 820)
 
     def __init__(self, dataset_name: str, beads: list[dict], *,
-                 data_bounds_nm=None, prefs: dict | None = None) -> None:
+                 data_bounds_nm=None, acquisition_rois=(), prefs: dict | None = None) -> None:
         super().__init__(None)
         self.setWindowTitle(f"MBM info — {dataset_name}")
         self.setWindowFlags(Qt.WindowType.Window)
 
         self._beads = beads
+        self._acquisition_rois = acquisition_rois
         self._prefs = prefs or {}
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -90,6 +98,10 @@ class MbmInfoWindow(QWidget):
             | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
         root.addWidget(summary)
+        frame_note = QLabel("Beads, acquisition ROIs and localization extent use recorded acquisition coordinates; "
+                            "viewer alignment and display Z scaling are not applied.")
+        frame_note.setWordWrap(True)
+        root.addWidget(frame_note)
 
         self._tabs = QTabWidget(self)
         self._tabs.addTab(self._build_drift_tab(dataset_name, beads), "Drift")
@@ -132,8 +144,13 @@ class MbmInfoWindow(QWidget):
         # fills its table with drift instead of fit residuals.
         self._region = AlignmentPlotWindow(
             [], None, data_bounds_nm=data_bounds_nm, single_channel=payload,
+            acquisition_rois=self._acquisition_rois,
             prefs=self._prefs)
         page = _as_page(self._region)
+        if self._acquisition_rois:
+            _prepend_note(page, "Cyan outlines: recorded MINFLUX acquisition ROIs in XY. "
+                          "Yellow box: measured localization extent. ROI depth is not recorded here; "
+                          "XZ/YZ/3D views show the localization extent.")
         if data_bounds_nm is None:
             # Say why the yellow data-region box is absent. The region is the
             # extent of the LOCALIZATIONS, which a standalone bead companion
@@ -229,10 +246,15 @@ def open_mbm_info(owner, ds, dataset_name: str | None = None):
     from minflux_viewer.ui.common.modeless import show_modeless
 
     state = getattr(owner, "_state", None)
+    from minflux_viewer.core.acquisition_metadata import rois_from_attrs
+    metadata = getattr(ds, "metadata", {}) or {}
+    did = str(metadata.get("msr_dataset_did") or (metadata.get("native_zarr_mfx_attrs") or {}).get("did") or "")
+    rois = [roi for roi in rois_from_attrs(metadata.get("native_zarr_root_attrs", {})) if did and roi.did == did]
     win = MbmInfoWindow(
         name,
         beads,
-        data_bounds_nm=dataset_loc_bounds_nm(ds),
+        data_bounds_nm=dataset_loc_bounds_nm(ds, acquisition_frame=True),
+        acquisition_rois=rois,
         prefs=getattr(state, "prefs", None),
     )
     show_modeless(win, owner)

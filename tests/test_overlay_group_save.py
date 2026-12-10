@@ -68,9 +68,9 @@ def test_every_sidecar_names_every_sibling_by_filename():
     for index in range(3):
         block = OS.overlay_block(datasets, files, index=index)
         assert block["member_index"] == index and block["member_count"] == 3
-        assert [m["data_file"] for m in block["members"]] == files
+        assert [m["data_stem"] for m in block["members"]] == [Path(name).stem for name in files]
         assert [m["lut"] for m in block["members"]] == ["Red", "Green", "Blue"]
-        assert all("/" not in m["data_file"] and "\\" not in m["data_file"]
+        assert all("/" not in m["data_stem"] and "\\" not in m["data_stem"]
                    for m in block["members"])
 
 
@@ -113,8 +113,8 @@ def test_save_group_writes_a_file_and_a_sidecar_per_channel(tmp_path):
     # every call carries the block, and each names all three siblings
     for index, call in enumerate(calls):
         assert call["overlay"]["member_index"] == index
-        assert [m["data_file"] for m in call["overlay"]["members"]] == [
-            "ch1.mat", "ch2.mat", "ch3.mat"]
+        assert [m["data_stem"] for m in call["overlay"]["members"]] == [
+            "ch1", "ch2", "ch3"]
 
 
 def test_filenames_are_resolved_before_anything_is_written(tmp_path):
@@ -124,12 +124,12 @@ def test_filenames_are_resolved_before_anything_is_written(tmp_path):
     seen = []
 
     def fake_save(ds, **kwargs):
-        seen.append([m["data_file"] for m in kwargs["overlay"]["members"]])
+        seen.append([m["data_stem"] for m in kwargs["overlay"]["members"]])
         return [Path(kwargs["data_path"])]
 
     OS.save_overlay_group(datasets, tmp_path / "run", "npy", save=fake_save)
     assert seen[0] == seen[1] == seen[2]
-    assert seen[0] == ["ch1.npy", "ch2.npy", "ch3.npy"]
+    assert seen[0] == ["ch1", "ch2", "ch3"]
 
 
 def test_saving_no_datasets_is_refused(tmp_path):
@@ -172,7 +172,7 @@ def test_siblings_are_looked_for_only_beside_the_set(tmp_path):
     (tmp_path / "b.mat").write_bytes(b"x")
     found, absent = OS.resolve_siblings(block, tmp_path, ["a.mat"])
     assert [p.name for _m, p in found] == ["b.mat"]
-    assert [m["data_file"] for m in absent] == ["c.mat"]
+    assert [m["data_stem"] for m in absent] == ["c"]
     # nothing missing once everything is loaded
     assert OS.missing_members(block, ["a.mat", "b.mat", "c.mat"]) == []
     # matched case-insensitively: the set is identified by recorded names
@@ -200,7 +200,7 @@ def test_group_round_trip_through_the_real_writers(tmp_path):
     assert meta["overlay"]["member_index"] == 1
     # every sibling it names is really there
     for member in meta["overlay"]["members"]:
-        assert (folder / member["data_file"]).is_file()
+        assert (folder / (member["data_stem"] + ".npy")).is_file()
 
     # ...and loading one carries the block onto the dataset
     ds = load_npy(str(folder / "ch2.npy"), prefs={"data": {}})

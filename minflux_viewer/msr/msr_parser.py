@@ -1,6 +1,7 @@
 import contextlib
 import logging
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -345,4 +346,18 @@ class GeneralMSRParser:
 
 
 def parse_general(msr_file: str, tmp_dir: str, log=print) -> dict[str, Any]:
-    return GeneralMSRParser().parse(msr_file, tmp_dir, log=log)
+    source = Path(msr_file)
+    try:
+        before = source.stat() if source.is_file() else None
+    except OSError:
+        before = None
+    result = GeneralMSRParser().parse(msr_file, tmp_dir, log=log)
+    if before is not None:
+        after = source.stat()
+        revision = (before.st_size, before.st_mtime_ns)
+        if revision != (after.st_size, after.st_mtime_ns):
+            raise ValueError("MSR source changed while being read")
+        result["source_revision"] = revision
+        for entry in result.get("datasets") or []:
+            entry["_source_revision"] = revision
+    return result

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
+from .entry_identity import entry_label
 from .session_export import subset_struct_fields
 
 
@@ -19,6 +20,7 @@ def build_viewer_dataset(job, *, msr_path, prefs, logs, progress,
     from minflux_viewer.core.loader_format_readers import load_from_mfx_array
     from minflux_viewer.msr.import_stamp import stamp_msr_dataset
     key = job["key"]
+    title = job.get("title") or entry_label(job["entry"])
     mfx = job["mfx"]
     if mfx is None:
         raise ValueError("mfx array not in memory — skipped.")
@@ -28,7 +30,7 @@ def build_viewer_dataset(job, *, msr_path, prefs, logs, progress,
         if "loc" in names and "loc" not in field_sel:
             field_sel = set(field_sel)
             field_sel.add("loc")
-            logs.append(f"[viewer] added required 'loc' field for '{key}' so it can render.")
+            logs.append(f"[viewer] added required 'loc' field for '{title}' so it can render.")
         mfx_to_load = subset_struct_fields(mfx, field_sel)
         if mfx_to_load is None:
             raise ValueError("selected fields contain no importable mfx data — skipped.")

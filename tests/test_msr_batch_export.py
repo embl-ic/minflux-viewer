@@ -7,6 +7,7 @@ and returned, so the export button appeared to do nothing.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -539,7 +540,11 @@ def test_include_all_images_covers_files_the_selection_never_saw(_app, monkeypat
 
 def test_all_images_survives_the_settings_round_trip(_app, tmp_path, monkeypatch):
     """Persisting ``None`` as an empty list would silently turn "all images"
-    into "no images" on the next launch."""
+    into "no images" on the next launch.
+
+    An explicit pick is different: raw stack indices address one file's stack
+    table, so they are never restored onto whatever file the next reader opens
+    -- they come back as "no images", not as stacks 0 and 3 of another file."""
     settings = tmp_path / "settings.json"
     monkeypatch.setattr(MsrReaderDialog, "_settings_path", lambda self: settings)
     dlg = MsrReaderDialog(state=None)
@@ -554,9 +559,11 @@ def test_all_images_survives_the_settings_round_trip(_app, tmp_path, monkeypatch
 
         dlg.image_field_selection = {0, 3}
         dlg._save_settings()
+        stored = json.loads(settings.read_text(encoding="utf-8"))
+        assert stored["image_field_selection"] == []
         reopened = MsrReaderDialog(state=None)
         try:
-            assert reopened.image_field_selection == {0, 3}
+            assert reopened.image_field_selection == set()
         finally:
             reopened.close()
     finally:
@@ -934,9 +941,10 @@ def test_datasets_sharing_a_label_both_export_with_their_own_data(_app, tmp_path
     alone dropped one of them and aborted the rest of the file."""
     np = pytest.importorskip("numpy")
 
-    big = np.zeros(500, dtype=[("tid", "u4")])
-    small = np.zeros(3, dtype=[("tid", "u4")])
-    third = np.zeros(7, dtype=[("tid", "u4")])
+    dtype = [("tid", "u4"), ("itr", "i4"), ("tim", "f8"), ("loc", "f8", (3,)), ("vld", "?")]
+    big, small, third = (np.zeros(count, dtype=dtype) for count in (500, 3, 7))
+    for array in (big, small, third):
+        array["vld"] = True
 
     dlg = MsrReaderDialog(state=None)
     try:
@@ -978,7 +986,9 @@ def test_export_reports_one_progress_unit_per_dataset_and_image(tmp_path,
     np = pytest.importorskip("numpy")
     from minflux_viewer.plugins.msr_reader import msr_reader_dialog as mod
 
-    arr = np.zeros(4, dtype=[("tid", "u4")])
+    arr = np.zeros(4, dtype=[("tid", "u4"), ("itr", "i4"), ("tim", "f8"),
+                             ("loc", "f8", (3,)), ("vld", "?")])
+    arr["vld"] = True
     parsed = {
         "mode": "modern", "msr": "x.msr",
         "datasets": [
@@ -988,7 +998,7 @@ def test_export_reports_one_progress_unit_per_dataset_and_image(tmp_path,
     }
     monkeypatch.setattr("minflux_viewer.msr.session_export.image_series_of", lambda *a, **k: [
         {"raw_index": 0, "name": "img"}])
-    monkeypatch.setattr("minflux_viewer.msr.session_export.export_image_series", lambda *a, **k: None)
+    monkeypatch.setattr("minflux_viewer.msr.session_export.export_image_series", lambda *a, **k: [])
     import minflux_viewer.msr.export as export_mod
     def _fake_export(*_a, on_prepared=None, on_format=None, **_k):
         if on_prepared is not None:
@@ -1008,7 +1018,7 @@ def test_export_reports_one_progress_unit_per_dataset_and_image(tmp_path,
     # reports its canonical preparation and then its format write, and the image
     # series reports itself. The last call must land exactly on the total.
     assert [label for _d, _t, label in seen] == [
-        "a", "a · mat", "b", "b · mat", "img"]
+        "a", "a · mat", "b", "b · mat", "Writing image img", "img"]
     totals = {t for _d, t, _l in seen}
     assert len(totals) == 1
     assert seen[-1][0] == pytest.approx(seen[-1][1])
@@ -1029,18 +1039,19 @@ def test_progress_weights_track_the_measured_cost_of_each_format():
         format_work_weight,
     )
 
-    assert format_work_weight("json") > format_work_weight("csv")
+    assert format_work_weight("csv") > format_work_weight("json")
+    assert format_work_weight("json") > format_work_weight("mat")
     assert format_work_weight("csv") > format_work_weight("mat")
     assert format_work_weight("mat") > format_work_weight("zarr")
     assert format_work_weight("zarr") > format_work_weight("npy")
     assert format_work_weight(".JSON") == format_work_weight("json")
 
-    # Writing the same dataset as JSON is most of a mixed-format run.
+    # Text tables still dominate a mixed-format run after faster JSON writing.
     rows = 1_000_000
     every = ["npy", "mat", "csv", "json"]
     total = dataset_work_weight(rows, every)
-    json_share = format_work_weight("json") * rows / 1_000_000
-    assert json_share / total > 0.5
+    text_share = sum(format_work_weight(fmt) for fmt in ("json", "csv")) * rows / 1_000_000
+    assert text_share / total > 0.7
 
     # Twice the rows is (essentially) twice the work.
     assert (dataset_work_weight(2 * rows, every)

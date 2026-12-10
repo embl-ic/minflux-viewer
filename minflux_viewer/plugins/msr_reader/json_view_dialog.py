@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMenu,
     QPlainTextEdit,
@@ -41,8 +42,15 @@ class JsonViewDialog(QDialog):
         self.setWindowTitle(title)
         self.resize(900, 680)
         self._data = data
+        from .preview_data import metadata_sample
+        self._sample, limited = metadata_sample(data)
+        self._copy_task = None
 
         layout = QVBoxLayout(self)
+        if limited:
+            notice = QLabel("Large metadata: this preview is abbreviated. Copy JSON copies the complete metadata in the background.")
+            notice.setWordWrap(True)
+            layout.addWidget(notice)
 
         bar = QHBoxLayout()
         self._filter_edit = QLineEdit(self)
@@ -75,13 +83,14 @@ class JsonViewDialog(QDialog):
         self._tabs.addTab(self.tree, "Tree")
         self._raw_edit = QPlainTextEdit(self)
         self._raw_edit.setReadOnly(True)
-        self._raw_edit.setPlainText(self._dumps(data))
-        self._tabs.addTab(self._raw_edit, "Raw JSON")
+        self._raw_edit.setPlainText(self._dumps(self._sample))
+        self._tabs.addTab(self._raw_edit, "JSON preview" if limited else "Raw JSON")
         layout.addWidget(self._tabs, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         copy_btn = buttons.addButton("Copy JSON", QDialogButtonBox.ButtonRole.ActionRole)
-        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self._dumps(self._data)))
+        self._copy_btn = copy_btn
+        copy_btn.clicked.connect(lambda _checked=False: self._copy_json(self._data))
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
         buttons.button(QDialogButtonBox.StandardButton.Close).clicked.connect(self.close)
@@ -94,7 +103,33 @@ class JsonViewDialog(QDialog):
         return json.dumps(data, indent=2, ensure_ascii=False, default=str)
 
     def _display_data(self):
-        return _json_compact(self._data) if self._compact_chk.isChecked() else self._data
+        return _json_compact(self._sample) if self._compact_chk.isChecked() else self._sample
+
+    def _copy_json(self, data):
+        from minflux_viewer.ui.common.background_tasks import BackgroundTask, shared_thread_pool
+        if self._copy_task is not None:
+            return
+        def work(report):
+            report("Serializing metadata")
+            return self._dumps(data)
+        task = BackgroundTask(work, description="Copy complete MSR metadata")
+        task.signals.done.connect(lambda text: QApplication.clipboard().setText(text))
+        task.signals.failed.connect(self._raw_edit.setPlainText)
+        task.signals.finished.connect(self._copy_finished)
+        self._copy_task = task
+        self._copy_btn.setEnabled(False)
+        shared_thread_pool("msr-work").start(task)
+
+    def _copy_finished(self):
+        self._copy_task = None
+        self._copy_btn.setEnabled(True)
+
+    def done(self, result):
+        from minflux_viewer.ui.common.background_tasks import retire_background_tasks
+        if self._copy_task is not None:
+            retire_background_tasks([self._copy_task], signal_names=("done", "failed", "finished"))
+            self._copy_task = None
+        super().done(result)
 
     def _rebuild(self) -> None:
         self.tree.clear()

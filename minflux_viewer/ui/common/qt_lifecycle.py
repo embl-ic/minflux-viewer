@@ -39,8 +39,13 @@ def gui_action(title: str):
             except Exception as exc:  # No Python exception may escape this Qt slot.
                 from PyQt6.QtWidgets import QMessageBox
 
+                from minflux_viewer.ui.widgets.text_select import enable_copyable_messages
+
+                enable_copyable_messages()
                 logging.getLogger(__name__).exception("%s failed", title)
-                owner._state.log(f"{title} failed: {exc}", "ERROR")
+                state = getattr(owner, "_state", None)
+                if state is not None:
+                    state.log(f"{title} failed: {exc}", "ERROR")
                 QMessageBox.critical(owner, title, str(exc))
                 return None
         return run

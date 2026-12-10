@@ -32,8 +32,8 @@ def test_documents_keep_text_globals_output_and_unsaved_edits(editor, tmp_path):
     two = editor._tab
     editor._run_all()
     assert "value" not in two.namespace
-    assert "17" in one.output.toPlainText()
-    assert "17" not in two.output.toPlainText()
+    assert "17" in one.output.toPlainText().splitlines()
+    assert "17" not in two.output.toPlainText().splitlines()
     editor.open_script_file(first.parent / "." / first.name)
     assert editor.tabs.count() == 2
     assert editor._tab is one

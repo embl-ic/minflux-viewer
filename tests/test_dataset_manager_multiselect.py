@@ -175,7 +175,8 @@ def test_right_click_outside_the_selection_keeps_the_single_row_menu(manager, mo
 
     entries = _menu_entries(mgr, monkeypatch, 3)
     assert not _BATCH_ENTRIES & set(entries)
-    assert entries[:6] == [
+    assert entries[:11] == [
+        "View in MSR Reader", "View acquisition sequence…", "View mbm info…", "View image series…", "",
         "Open file location", "", "Reset", "Save as…", "Close", "Duplicate",
     ]
 
@@ -186,7 +187,8 @@ def test_a_single_selection_keeps_the_single_row_menu(manager, monkeypatch):
 
     entries = _menu_entries(mgr, monkeypatch, 2)
     assert not _BATCH_ENTRIES & set(entries)
-    assert entries[:6] == [
+    assert entries[:11] == [
+        "View in MSR Reader", "View acquisition sequence…", "View mbm info…", "View image series…", "",
         "Open file location", "", "Reset", "Save as…", "Close", "Duplicate",
     ]
 

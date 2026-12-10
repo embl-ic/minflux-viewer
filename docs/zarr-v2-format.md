@@ -86,6 +86,12 @@ the root. Native MFX attributes such as `did`, `acquisition_date`, `measurement`
 `scan_range` remain directly on `mfx`. This makes the relationship with the vendor
 store visible while reserved `_minflux_viewer_*` keys identify the extension.
 
+Acquisition dates are restored from the native MFX record as well as viewer
+metadata. On MSR import, the recorded used-bead list may come from the vendor's
+top-level `mbm` controls or its older `grd/mbm` location; the saved store carries
+the effective list on `grd/mbm`. An explicitly empty list remains empty. A list
+omitted by an older exporter cannot be reconstructed without the source MSR.
+
 ## Data rules
 
 ### Raw MFX

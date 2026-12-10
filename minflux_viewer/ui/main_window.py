@@ -2245,6 +2245,12 @@ class MainWindow(QMainWindow):
                 and editor is not None and not editor.confirm_close()):
             event.ignore()
             return
+        if not self._is_shutting_down:
+            for reader in list(getattr(self, "_plugin_msr_reader_dialogs", None) or ()):
+                confirm = getattr(reader, "confirm_close", None)
+                if callable(confirm) and not confirm():
+                    event.ignore()
+                    return
         self._is_shutting_down = True
         from minflux_viewer.ui.common.qt_lifecycle import cleanup_callback, remove_event_filter
 

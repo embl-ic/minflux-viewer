@@ -31,6 +31,7 @@ class ViewerAlignmentDialog(QDialog):
         *,
         confocal_candidates=None,
         reserved_names=(),
+        labels=None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Open in MINFLUX viewer")
@@ -70,9 +71,11 @@ class ViewerAlignmentDialog(QDialog):
         self._ref_label = QLabel("Reference dataset:")
         ref_row.addWidget(self._ref_label)
         self.ref_combo = QComboBox(self)
-        self.ref_combo.addItems(selected)
+        for key in selected:
+            self.ref_combo.addItem((labels or {}).get(key, key), key)
         self.ref_combo.setCurrentIndex(0)
-        self.ref_combo.currentTextChanged.connect(self._on_reference_changed)
+        self.ref_combo.currentIndexChanged.connect(
+            lambda _index: self._on_reference_changed(self.reference_dataset()))
         ref_row.addWidget(self.ref_combo, 1)
         layout.addLayout(ref_row)
 
@@ -95,7 +98,7 @@ class ViewerAlignmentDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        self._on_reference_changed(self.ref_combo.currentText())
+        self._on_reference_changed(self.reference_dataset())
         if len(selected) < 2:
             for widget in (
                 label,
@@ -150,7 +153,7 @@ class ViewerAlignmentDialog(QDialog):
         return self.align_combo.currentText().strip().lower()
 
     def reference_dataset(self) -> str:
-        return self.ref_combo.currentText()
+        return self.ref_combo.currentData() or self.ref_combo.currentText()
 
     def confocal_options(self):
         return None if self.confocal_widget is None else self.confocal_widget.options()

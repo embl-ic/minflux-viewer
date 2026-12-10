@@ -47,6 +47,7 @@ class BackgroundTaskSignals(QObject):
     """Terminal/result signals shared by ordinary GUI-owned operations."""
 
     stage = pyqtSignal(str)
+    progress = pyqtSignal(float, float, str)
     done = pyqtSignal(object)
     failed = pyqtSignal(str)
     failure = pyqtSignal(object)

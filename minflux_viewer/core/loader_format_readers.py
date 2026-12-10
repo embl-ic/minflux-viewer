@@ -841,13 +841,18 @@ _CSV_COL_ALIASES: dict[str, str] = {
 _CANONICAL_CSV_BOOL_FIELDS = frozenset({"bot", "eot", "fnl", "vld"})
 
 
-_CANONICAL_CSV_U8_FIELDS = frozenset({"sqi", "sta", "thi"})
+_CANONICAL_CSV_INT_DTYPES = {
+    **dict.fromkeys(("ecc", "eco", "itr"), np.int32),
+    # Legacy status bitfields include -1/4096/4098, and sequence/thread IDs
+    # may exceed a byte. Narrowing 4098 to uint8 creates modern status 2
+    # (non-final), incorrectly discarding every final localization.
+    **dict.fromkeys(("gri", "tid", "sqi", "sta", "thi"), np.int64),
+}
 
-
-_CANONICAL_CSV_I32_FIELDS = frozenset({"ecc", "eco", "itr"})
-
-
-_CANONICAL_CSV_I64_FIELDS = frozenset({"gri", "tid"})
+# Compatibility exports of the loader facade, derived from the same dtype map.
+_CANONICAL_CSV_I32_FIELDS = frozenset(name for name, dtype in _CANONICAL_CSV_INT_DTYPES.items() if dtype == np.int32)
+_CANONICAL_CSV_I64_FIELDS = frozenset(name for name, dtype in _CANONICAL_CSV_INT_DTYPES.items() if dtype == np.int64)
+_CANONICAL_CSV_U8_FIELDS = frozenset(name for name, dtype in _CANONICAL_CSV_INT_DTYPES.items() if dtype == np.uint8)
 
 
 def _canonical_csv_dtype(headers: list[str]) -> np.dtype:
@@ -881,14 +886,8 @@ def _canonical_csv_dtype(headers: list[str]) -> np.dtype:
             continue
         if name in _CANONICAL_CSV_BOOL_FIELDS:
             dtype = np.bool_
-        elif name in _CANONICAL_CSV_U8_FIELDS:
-            dtype = np.uint8
-        elif name in _CANONICAL_CSV_I32_FIELDS:
-            dtype = np.int32
-        elif name in _CANONICAL_CSV_I64_FIELDS:
-            dtype = np.int64
         else:
-            dtype = np.float64
+            dtype = _CANONICAL_CSV_INT_DTYPES[name] if name in _CANONICAL_CSV_INT_DTYPES else np.float64
         fields.append((name, dtype))
         index += 1
     return np.dtype(fields)
@@ -1052,9 +1051,7 @@ def load_csv(path: str | Path, prefs: dict | None = None, *,
         # np.loadtxt/csv give float64 for every column; restore the dtypes the
         # canonical layout expects so `vld` masks and `itr` compares correctly.
         typed = dict(data)
-        for name, dtype in (("itr", np.int32), ("tid", np.int64), ("eco", np.int32),
-                            ("ecc", np.int32), ("gri", np.int64), ("sta", np.uint8),
-                            ("thi", np.uint8), ("sqi", np.uint8)):
+        for name, dtype in _CANONICAL_CSV_INT_DTYPES.items():
             if name in typed:
                 typed[name] = np.asarray(typed[name]).astype(dtype, copy=False)
         for name in ("vld", "fnl", "bot", "eot"):
@@ -1218,7 +1215,9 @@ def _json_column_slow(key: str, values: list) -> np.ndarray | None:
     """Gaps, mixed literals or ragged vectors -- the per-value path."""
     present = [v for v in values if v is not _MISSING and v is not None]
     if not present:
-        return None
+        if key in _JSON_GAP_INTOLERANT:
+            raise ValueError(f"JSON record 0 has no '{key}', which other records carry.")
+        return np.full(len(values), np.nan)
     gaps = len(present) != len(values)
     if gaps and key in _JSON_GAP_INTOLERANT:
         first = next(i for i, v in enumerate(values) if v is _MISSING or v is None)
@@ -1249,6 +1248,8 @@ def _json_column_slow(key: str, values: list) -> np.ndarray | None:
 def _json_number(value) -> float:
     """A JSON number (or boolean) as float; text is not a number here, as the
     whole-column path (where NumPy makes such a column text) already treats it."""
+    if value is None:
+        return float("nan")
     kind = type(value)
     if kind is not float and kind is not int and kind is not bool:
         raise TypeError(value)
@@ -1643,7 +1644,9 @@ class _StreamedColumn:
             try:
                 for comp, item in zip(self.comps, value):
                     item_kind = type(item)
-                    if item_kind is not float and item_kind is not int and item_kind is not bool:
+                    if item is None:
+                        item = _NAN
+                    elif item_kind is not float and item_kind is not int and item_kind is not bool:
                         raise TypeError(item)
                     comp.append(item)
             except (TypeError, OverflowError):
@@ -1713,7 +1716,9 @@ class _StreamedColumn:
                 if j < len(value):
                     item = value[j]
                     kind = type(item)
-                    if kind is not float and kind is not int and kind is not bool:
+                    if item is None:
+                        item = _NAN
+                    elif kind is not float and kind is not int and kind is not bool:
                         raise TypeError(item)
                     comp.append(float(item))
                 else:
@@ -1725,11 +1730,11 @@ class _StreamedColumn:
 
     def result(self, key: str) -> np.ndarray | None:
         """The column, or None when it is not data (or never had a value)."""
-        if self.mode is None:
-            return None
         if self.first_gap is not None and key in _JSON_GAP_INTOLERANT:
             raise ValueError(
                 f"JSON record {self.first_gap} has no '{key}', which other records carry.")
+        if self.mode is None:
+            return np.full(self.rows, np.nan)
         if self.mode == "skip":
             return None
         if self.mode == "vector":

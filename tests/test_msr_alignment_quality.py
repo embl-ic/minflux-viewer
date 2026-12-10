@@ -42,6 +42,36 @@ def test_bead_residual_comment_evaluations():
     c = bead_residual_comment([700, 200, 0], [4, 3, 0], included=True, rmse_xy_nm=6.0)
     assert "raw offset" in c
 
+
+def test_save_transform_button_uses_the_live_bead_subset(qtbot, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QDialog, QFileDialog, QPushButton
+
+    from minflux_viewer.plugins.msr_reader.alignment_plot_window import AlignmentPlotWindow
+
+    ref = _ref_positions_m()
+    mov = ref - np.array([40e-9, -25e-9, 30e-9])
+    mov[0, :2] += 500e-9
+    original = align_channels_from_arrays("ref", _beads(ref), "mov", _beads(mov))
+    owner = QDialog()
+    qtbot.addWidget(owner)
+    saved = []
+    target = str(tmp_path / "transform.csv")
+    owner._channel_alignment_defaults = lambda: {"transform": target}
+    owner._write_alignment_transform_csv = lambda path, results: saved.append((path, results))
+    plot = AlignmentPlotWindow([original], owner)
+    qtbot.addWidget(plot)
+    plot._excluded_gris = {1}
+    plot._recompute_and_refresh()
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: (target, "CSV"))
+    next(button for button in plot.findChildren(QPushButton)
+         if button.text() == "Save current transform matrix…").click()
+    assert len(saved) == 1 and saved[0][0] == target
+    result = saved[0][1][0]
+    assert 1 not in result.bead_ids
+    np.testing.assert_allclose(result.matrix_4x4, plot._current[0]["matrix_4x4"])
+    assert not np.allclose(result.matrix_4x4, original.matrix_4x4)
+    plot.close()
+
 _POINT_DTYPE = np.dtype([("gri", "<u4"), ("xyz", "<f8", (3,))])
 
 

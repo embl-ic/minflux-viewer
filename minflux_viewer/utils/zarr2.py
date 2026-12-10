@@ -340,6 +340,53 @@ class Array:
     def __getitem__(self, item) -> np.ndarray:
         return self._read_all()[item]
 
+    def read_region(self, slices, *, max_decode_bytes=None, max_chunks=None, check_cancelled=None):
+        """Read a bounded unit-step rectangle, decoding only overlapping chunks.
+
+        The decode budget covers all full uncompressed intersecting chunks as
+        well as the result: codecs cannot decode only part of a chunk.
+        """
+        import itertools
+        import math
+
+        if len(slices) != len(self.shape):
+            raise ValueError("One slice per array dimension is required")
+        bounds = [part.indices(size) for part, size in zip(slices, self.shape)]
+        if any(step != 1 for _start, _stop, step in bounds):
+            raise ValueError("Region reads require unit-step slices")
+        shape = tuple(max(0, stop - start) for start, stop, _step in bounds)
+        chunk_bytes = math.prod(self.chunks) * self.dtype.itemsize
+        if max_decode_bytes is not None and max(chunk_bytes, math.prod(shape) * self.dtype.itemsize) > max_decode_bytes:
+            raise ValueError("Array/chunk exceeds the QC preview memory limit; select a smaller field or use Open/Export.")
+        out = np.empty(shape, self.dtype)
+        if any(size == 0 for size in shape):
+            return out
+        fill = self._fill if self._fill is not None else np.zeros((), self.dtype)
+        codec, filters = self._codecs()
+        grid = [range(start // chunk, (stop - 1) // chunk + 1)
+                for (start, stop, _step), chunk in zip(bounds, self.chunks)]
+        count = math.prod(len(axis) for axis in grid)
+        if max_chunks is not None and count > max_chunks:
+            raise ValueError("Too many chunks for QC preview; reduce preview rows or use Open/Export.")
+        if max_decode_bytes is not None and count * chunk_bytes > max_decode_bytes:
+            raise ValueError("Chunk decoding exceeds the QC preview memory limit; reduce preview rows or use Open/Export.")
+        for indices in itertools.product(*grid):
+            if check_cancelled is not None:
+                check_cancelled()
+            starts = [index * chunk for index, chunk in zip(indices, self.chunks)]
+            low = [max(start, bound[0]) for start, bound in zip(starts, bounds)]
+            high = [min(start + chunk, bound[1]) for start, chunk, bound in zip(starts, self.chunks, bounds)]
+            target = tuple(slice(lo - bound[0], hi - bound[0]) for lo, hi, bound in zip(low, high, bounds))
+            key = f"{self._path}/" + (self._sep.join(map(str, indices)) if indices else "0")
+            raw = self._store.get(key)
+            if raw is None:
+                out[target] = fill
+            else:
+                block = self._decode_chunk(raw, codec, filters, math.prod(self.chunks)).reshape(self.chunks, order=self._order)
+                source = tuple(slice(lo - start, hi - start) for lo, hi, start in zip(low, high, starts))
+                out[target] = block[source]
+        return out
+
     def __len__(self) -> int:
         return self.shape[0] if self.shape else 0
 

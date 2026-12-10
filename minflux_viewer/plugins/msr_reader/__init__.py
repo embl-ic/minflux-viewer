@@ -19,8 +19,9 @@ from .. import PluginEntry, register
 def _launch(state, parent=None) -> None:
     # Import lazily so importing the plugin package does not pull in Qt
     # machinery until the user actually opens the dialog.
-    from .msr_reader_dialog import MsrReaderDialog, register_msr_dialog
-    dlg = MsrReaderDialog(state, parent=parent)
+    from .msr_reader_dialog import register_msr_dialog
+    from .workspace import MsrWorkspaceDialog
+    dlg = MsrWorkspaceDialog(state, parent=parent)
     # Retain on the parent so it survives this function (the dialog is an unowned,
     # WA_DeleteOnClose top-level window). register_msr_dialog keeps a *list*, so
     # each menu launch opens an independent reader instead of replacing the last.

@@ -34,7 +34,7 @@ import numpy as np
 from . import formats as _formats
 from . import overlay_save as _ov_save
 from .acquisition_time import acquisition_metadata
-from .file_transactions import atomic_file_writer, file_transaction
+from .file_transactions import atomic_file_writer, destination_locks, file_transaction
 
 #: Tag identifying the metadata sidecar JSON (a dict; filter/data JSON are lists).
 METADATA_JSON_MARKER = "minflux_viewer_metadata"
@@ -155,7 +155,12 @@ def write_metadata_sidecar(ds, path, *, data_filename: str | None = None,
     output.parent.mkdir(parents=True, exist_ok=True)
     payload = build_metadata(ds, data_filename=data_filename, content="raw",
                              roi_records=roi_records)
-    with file_transaction([output]) as staged:
+    data_name = data_filename or dataset_data_filename(ds)
+    data_target = output.parent / data_name if data_name else None
+    protected = [metadata_sidecar_path(data_target)] if data_target is not None else []
+    with file_transaction([output], protected=protected) as staged:
+        if data_target is not None:
+            _validate_shared_recipe(ds, data_target, "raw", include_output=True)
         staged[output].write_text(json.dumps(payload, indent=2, ensure_ascii=False),
                                  encoding="utf-8")
     return output
@@ -173,10 +178,107 @@ def metadata_sidecar_path(data_path, *, suffix: str | None = None) -> Path:
     return p.with_name(f"{p.stem}_{suffix or METADATA_SUFFIX}.json")
 
 
+def metadata_sidecar_candidates(data_path) -> tuple[Path, Path]:
+    """Universal recipe first; old extension-bearing names are read-only compatibility."""
+    path = Path(data_path)
+    return (metadata_sidecar_path(path), path.with_name(f"{path.name}_{METADATA_SUFFIX}.json"))
+
+
+def existing_metadata_sidecar_path(data_path) -> Path:
+    """Find the universal recipe, with compatibility for earlier exports."""
+    universal, legacy = metadata_sidecar_candidates(data_path)
+    return universal if universal.exists() or not legacy.exists() else legacy
+
+
+def _read_shared_recipe(path: Path) -> dict:
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid shared processing recipe '{path}': {error}") from error
+    if not is_metadata_json_payload(meta):
+        raise ValueError(f"Invalid shared processing recipe: {path}")
+    return meta
+
+
+def compatible_shared_recipe(ds, output: Path, content: str = "raw") -> bool:
+    """Whether an existing universal recipe can serve another representation.
+
+    Compare the complete recipe except the display name and filename binding.
+    This is recipe compatibility, not independent proof of acquisition identity.
+    """
+    recipe = metadata_sidecar_path(output)
+    if not recipe.is_file():
+        return False
+    old = _read_shared_recipe(recipe)
+    binding = old.get("data_stem") or (Path(old["data_file"]).stem if old.get("data_file") else None)
+    if binding and str(binding).casefold() != output.stem.casefold():
+        return False
+    expected = build_metadata(ds, data_filename=output.name, content=content)
+    ignored = {"name", "data_stem", "data_file"}
+    return ({key: value for key, value in old.items() if key not in ignored}
+            == {key: value for key, value in expected.items() if key not in ignored})
+
+
+def _validate_shared_recipe(ds, output: Path, content: str, *,
+                            filter_mode: str = "flag", include_output: bool = False) -> None:
+    """Different acquisitions or raw/baked states cannot share one recipe stem."""
+    checked = set()
+    for extension in set(_EXT.values()) - {".zarr", ".zarr.zip"}:
+        sibling = output.with_name(output.stem + extension)
+        if (sibling == output and not include_output) or not sibling.is_file():
+            continue
+        recipe = existing_metadata_sidecar_path(sibling)
+        if recipe in checked or not recipe.is_file():
+            continue
+        checked.add(recipe)
+        meta = _read_shared_recipe(recipe)
+        if meta.get("content", "raw") != content:
+            raise ValueError("Raw and baked snapshots need different filename stems when sharing processing metadata.")
+        did = ds.metadata.get("msr_dataset_did")
+        if did and meta.get("msr_dataset_did") and str(did) != str(meta["msr_dataset_did"]):
+            raise ValueError("Another acquisition already uses this processing-metadata stem; choose a different filename.")
+        if content == "snapshot":
+            original = (meta.get("calibration") or {}).get("baked_z_scaling_factor", 1.0)
+            transform = ds.state.get("overlay_transform") or ds.state.get("render_transform_2d")
+            if (float(original) != float(ds.cali.z_scaling_factor or 1.0)
+                    or meta.get("transform_baked") != _sanitize(transform)
+                    or meta.get("filter_specs_baked", []) != _sanitize(ds.state.get("filter_specs") or [])
+                    or (meta.get("snapshot") or {}).get("filter_mode", "flag") != filter_mode):
+                raise ValueError("Different baked processing states need different filename stems.")
+
+
 # ---------------------------------------------------------------------------
 # Canonical raw mfx reconstruction (Abberior / m2410 layout)
 # ---------------------------------------------------------------------------
-def dataset_to_mfx_array(ds) -> np.ndarray:
+def dataset_to_mfx_array(ds, *, imspector_layout: bool = False) -> np.ndarray:
+    """Recompose canonical raw records, allocating only the destination buffer."""
+    fields, fill = _mfx_fields(ds)
+    if imspector_layout:
+        layout: list[tuple] = []
+        for field in fields:
+            name, dtype = field[:2]
+            values = fill[name]
+            if (name in _IMSPECTOR_BOOL_FIELDS and len(field) == 2
+                    and np.dtype(dtype).kind in "iu" and np.isin(values[0], (0, 1)).all()):
+                layout.append((name, np.bool_))
+            elif name == "dcr" and len(field) == 2:
+                layout.append((name, dtype, (1,)))
+            else:
+                layout.append(field)
+        fields = layout
+    n = len(next(iter(fill.values()))[0])
+    arr = np.zeros(n, dtype=np.dtype(fields))
+    for key, columns in fill.items():
+        if len(columns) == 1:
+            values = columns[0]
+            arr[key] = values[:, None] if arr[key].ndim == 2 else values
+        else:
+            for index, values in enumerate(columns):
+                arr[key][:, index] = values
+    return arr
+
+
+def _mfx_fields(ds):
     """Reconstruct the canonical raw ``mfx`` (all iterations) as an m2410-style
     structured array, recombining the split components back into vectors.
 
@@ -211,7 +313,7 @@ def dataset_to_mfx_array(ds) -> np.ndarray:
         n = len(np.asarray(next(iter(raw.values()))).ravel())
 
     fields: list[tuple] = []
-    fill: dict[str, np.ndarray] = {}
+    fill: dict[str, tuple[np.ndarray, ...]] = {}
     vectors: dict[str, tuple] = {}          # base -> its field, placed below
     owner: dict[str, str] = {}              # component column -> its vector
 
@@ -221,14 +323,13 @@ def dataset_to_mfx_array(ds) -> np.ndarray:
             cols = [np.asarray(raw[c]).ravel() for c in comps]
             if all(c.size == n for c in cols):
                 vectors[base] = (base, cols[0].dtype, (3,))
-                fill[base] = np.column_stack(cols)
+                fill[base] = tuple(cols)
                 owner.update(dict.fromkeys(comps, base))
 
     if "dcr_0" in keys and "dcr_1" in keys:
-        a = np.column_stack([np.asarray(raw["dcr_0"]).ravel(),
-                             np.asarray(raw["dcr_1"]).ravel()])
-        if a.shape[0] == n:
-            vectors["dcr"] = ("dcr", a.dtype, (2,))
+        a = (np.asarray(raw["dcr_0"]).ravel(), np.asarray(raw["dcr_1"]).ravel())
+        if all(value.size == n for value in a):
+            vectors["dcr"] = ("dcr", np.result_type(*[value.dtype for value in a]), (2,))
             fill["dcr"] = a
             owner.update(dict.fromkeys(("dcr_0", "dcr_1", "dcr"), "dcr"))
 
@@ -241,21 +342,34 @@ def dataset_to_mfx_array(ds) -> np.ndarray:
         v = np.asarray(raw[key]).ravel()
         if v.ndim == 1 and v.size == n:
             fields.append((key, v.dtype))
-            fill[key] = v
+            fill[key] = (v,)
 
     # The m2410 parser requires a flat 'itr'; coordinate-built datasets (attr
     # fallback) may lack itr/vld — synthesize a single-iteration, all-valid store.
     if "itr" not in fill:
         fields.append(("itr", np.int32))
-        fill["itr"] = np.zeros(n, dtype=np.int32)
+        fill["itr"] = (np.zeros(n, dtype=np.int32),)
     if "vld" not in fill:
         fields.append(("vld", np.uint8))
-        fill["vld"] = np.ones(n, dtype=np.uint8)
+        fill["vld"] = (np.ones(n, dtype=np.uint8),)
 
-    arr = np.zeros(n, dtype=np.dtype(fields))
-    for key, v in fill.items():
-        arr[key] = v
-    return arr
+    return fields, {field[0]: fill[field[0]] for field in fields}
+
+
+def dataset_to_mfx_columns(ds) -> dict[str, np.ndarray]:
+    """Canonical flat columns without an intermediate structured row table."""
+    fields, fill = _mfx_fields(ds)
+    columns = {}
+    for field in fields:
+        name, dtype = field[:2]
+        values = fill[name]
+        if len(values) == 1:
+            columns[name] = values[0]
+        else:
+            suffixes = _VEC_BASES[name] if name in _VEC_BASES else ("0", "1")
+            for suffix, value in zip(suffixes, values):
+                columns[f"{name}_{suffix}"] = value.astype(dtype, copy=False)
+    return columns
 
 
 #: m2410 flags Imspector writes as booleans. A MATLAB source loads ``logical``
@@ -488,7 +602,9 @@ def _sanitize(obj: Any) -> Any:
     if isinstance(obj, np.ndarray):
         return _sanitize(obj.tolist())
     if isinstance(obj, np.generic):
-        return obj.item()
+        return _sanitize(obj.item())
+    if isinstance(obj, float) and not np.isfinite(obj):
+        return None
     return obj
 
 
@@ -531,7 +647,7 @@ def build_metadata(ds, *, data_filename: str | None = None,
         METADATA_JSON_MARKER: 1,
         "content": content,
         "name": getattr(ds, "name", None),
-        "data_file": data_filename,
+        "data_stem": Path(data_filename).stem if data_filename else None,
         "original_source_version": md.get("source_version"),
         "source_format": md.get("source_format"),
         # Identity, so a sidecar handed over on its own can find the dataset it
@@ -570,10 +686,17 @@ def build_metadata(ds, *, data_filename: str | None = None,
     native = md.get("native_zarr_mfx_attrs")
     if isinstance(native, dict) and native:
         block: dict = {"mfx_attrs": native}
+        if isinstance(md.get("native_zarr_root_attrs"), dict):
+            block["root_attrs"] = md["native_zarr_root_attrs"]
         provenance = md.get(NATIVE_PROVENANCE_KEY)
         if isinstance(provenance, dict) and provenance:
             block["provenance"] = provenance      # e.g. matched by file name only
         meta[NATIVE_ACQUISITION_KEY] = block
+    from .reference_metadata import reference_metadata
+
+    reference = reference_metadata(ds)
+    if reference:
+        meta["reference_beads"] = reference
     # One-dataset-per-file formats cannot hold an overlay, so a saved group is
     # several files made a set again by this block: the siblings named by
     # FILENAME, so the folder can be moved or renamed as a whole. An addition to
@@ -599,11 +722,14 @@ def build_metadata(ds, *, data_filename: str | None = None,
 # ---------------------------------------------------------------------------
 @atomic_file_writer
 def _write_mat(path: Path, mfx: np.ndarray, *, root: str = "mfx") -> None:
+    _write_mat_fields(path, {name: mfx[name] for name in mfx.dtype.names}, root=root)
+
+
+def _write_mat_fields(path: Path, fields: dict, *, root: str = "mfx") -> None:
     from scipy.io import savemat
 
     # A single MATLAB struct with length-N array fields (Abberior 'data_new'
     # layout) — NOT a length-N struct array (which a structured ndarray becomes).
-    fields = {name: mfx[name] for name in mfx.dtype.names}
     savemat(str(path), {str(root): fields}, do_compression=True, long_field_names=True)
 
 
@@ -614,33 +740,36 @@ def _write_npy(path: Path, mfx: np.ndarray) -> None:
 
 @atomic_file_writer
 def _write_json(path: Path, mfx: np.ndarray) -> None:
-    names = mfx.dtype.names
-    # Keep the File > Save JSON shape (a JSON array of records), but stream one
-    # record at a time.  Building a Python dict/list for every row made a large
-    # MSR export consume many times the raw data size before it reached disk.
+    _write_json_fields(path, {key: (mfx[key],) for key in mfx.dtype.names})
+
+
+def _json_values(values: np.ndarray) -> list:
+    """Convert one bounded numeric chunk; JSON null represents non-finite data."""
+    values = np.asarray(values)
+    if values.dtype.kind in "fc" and not np.isfinite(values).all():
+        plain = values.astype(object)
+        plain[~np.isfinite(values)] = None
+        return plain.tolist()
+    return values.tolist()
+
+
+def _write_json_fields(path: Path, fields: dict[str, tuple[np.ndarray, ...]]) -> None:
+    names = list(fields)
+    n = len(next(iter(fields.values()))[0]) if names else 0
     with path.open("w", encoding="utf-8") as handle:
         handle.write("[")
-        first_chunk = True
-        chunk: list[dict] = []
-        for row in mfx:
-            record = {}
-            for key in names:
-                value = row[key]
-                record[key] = value.tolist() if isinstance(value, np.ndarray) else (
-                    value.item() if isinstance(value, np.generic) else value)
-            chunk.append(record)
-            if len(chunk) < 4096:
-                continue
-            if not first_chunk:
+        for start in range(0, n, 4096):
+            stop = min(start + 4096, n)
+            columns = [
+                _json_values(parts[0][start:stop] if len(parts) == 1 else
+                             np.column_stack([part[start:stop] for part in parts]))
+                for parts in fields.values()
+            ]
+            chunk = [dict(zip(names, row)) for row in zip(*columns)]
+            if start:
                 handle.write(",")
-            encoded = json.dumps(chunk, ensure_ascii=False, separators=(",", ":"))
-            handle.write(encoded[1:-1])
-            first_chunk = False
-            chunk.clear()
-        if chunk:
-            if not first_chunk:
-                handle.write(",")
-            encoded = json.dumps(chunk, ensure_ascii=False, separators=(",", ":"))
+            encoded = json.dumps(chunk, ensure_ascii=False, separators=(",", ":"),
+                                 allow_nan=False)
             handle.write(encoded[1:-1])
         handle.write("]")
 
@@ -775,7 +904,7 @@ def write_spreadsheet_csv(
     if output.suffix.lower() != ".csv":
         output = output.with_suffix(".csv")
     output.parent.mkdir(parents=True, exist_ok=True)
-    sidecar = metadata_sidecar_path(output)
+    sidecar = existing_metadata_sidecar_path(output)
     with file_transaction([output], protected=[sidecar]) as staged, staged[output].open("w", encoding="utf-8", newline="") as handle:
         if sidecar.exists():
             raise ValueError(f"An existing processing recipe would become stale: {sidecar}. Choose another CSV filename.")
@@ -1179,10 +1308,22 @@ def _save_processed(
             _write_columns(fmt, data_path, columns)
             snapshot_meta = {"filter_mode": filter_mode, "rows_dropped": dropped,
                              "n_rows": len(next(iter(columns.values()))) if columns else 0}
+        elif fmt == "mat":
+            fields, parts = _mfx_fields(ds)
+            columns = {field[0]: (parts[field[0]][0] if len(parts[field[0]]) == 1 else
+                                 np.column_stack(parts[field[0]]).astype(field[1], copy=False))
+                       for field in fields}
+            _write_mat_fields(data_path, columns)
+        elif fmt == "csv":
+            _write_csv(data_path, dataset_to_mfx_columns(ds))
+        elif fmt == "json":
+            fields, parts = _mfx_fields(ds)
+            # Match the canonical structured writer's component casting.
+            parts = {field[0]: tuple(value.astype(field[1], copy=False)
+                                    for value in parts[field[0]]) for field in fields}
+            _write_json_fields(data_path, parts)
         else:
-            mfx = dataset_to_mfx_array(ds)
-            if fmt == "npy":
-                mfx = imspector_npy_layout(mfx)
+            mfx = dataset_to_mfx_array(ds, imspector_layout=fmt == "npy")
             write_raw_array(data_path, fmt, mfx)
         written.append(data_path)
         if fmt in {"zarr", "zarr_zip"}:
@@ -1191,9 +1332,9 @@ def _save_processed(
         data_filename = data_path.name
     else:
         # Metadata-only (file-backed): sidecar next to the existing data file.
-        stem = Path(getattr(ds.file, "name", "dataset") or "dataset").stem or "dataset"
+        name = getattr(ds.file, "name", "dataset") or "dataset"
         folder = Path(metadata_dir or getattr(ds.file, "folder", "") or ".")
-        sidecar = metadata_sidecar_path(folder / stem)
+        sidecar = metadata_sidecar_path(folder / name)
         data_filename = getattr(ds.file, "name", None)
         content = "raw"          # nothing baked when only the recipe is written
 
@@ -1224,12 +1365,15 @@ def save_processed(
     include: dict | None = None, filter_mode: str = "flag", related_datasets=None,
     roi_records=None, image_specs=None, project_name: str | None = None,
     zarr_overwrite: str = "replace", overlay: dict | None = None, log=None,
+    preserve_recipe: bool = False,
 ) -> list[Path]:
     """Save canonical raw or a processed snapshot and optional processing recipe.
 
     Ordinary files and their requested recipe are fully prepared before replacing
     old outputs, with rollback on handled publication failure. Zarr retains its
     own validated store transaction. See ``_save_processed`` for format options.
+    ``preserve_recipe`` reuses an existing compatible universal recipe unchanged
+    when adding another representation, instead of replacing that recipe.
     """
     options = dict(fmt=fmt, content=content, include=include, filter_mode=filter_mode,
                    related_datasets=related_datasets, roi_records=roi_records,
@@ -1246,19 +1390,33 @@ def save_processed(
         targets.append(output)
         sidecar = metadata_sidecar_path(output)
     else:
-        stem = Path(getattr(ds.file, "name", "dataset") or "dataset").stem or "dataset"
+        name = getattr(ds.file, "name", "dataset") or "dataset"
         folder = Path(metadata_dir or getattr(ds.file, "folder", "") or ".")
-        sidecar = metadata_sidecar_path(folder / stem)
-    if (include or {}).get("recipe", True):
-        targets.append(sidecar)
-    if not targets:
-        return []
-    with file_transaction(targets, protected=[sidecar]) as staged:
-        if output is not None and sidecar not in targets and sidecar.exists():
-            raise ValueError(
-                f"An existing processing recipe would become stale: {sidecar}. "
-                "Include a new recipe or choose a different output filename.")
-        _save_processed(ds, data_path=staged[output] if output is not None else None,
-                        metadata_dir=staged[sidecar].parent if output is None else metadata_dir,
-                        **options)
-    return targets
+        sidecar = metadata_sidecar_path(folder / name)
+    identity_path = output if output is not None else folder / name
+    protected = [sidecar, *metadata_sidecar_candidates(identity_path)[1:]]
+    with destination_locks([*targets, *protected]):
+        recipe_requested = (include or {}).get("recipe", True)
+        preserve = output is not None and preserve_recipe and recipe_requested and sidecar.exists()
+        if preserve:
+            assert output is not None
+            if not compatible_shared_recipe(ds, output, content):
+                raise ValueError(f"Existing shared processing recipe is incompatible: {sidecar}")
+            options["include"] = {**(include or {}), "recipe": False}
+        elif recipe_requested:
+            targets.append(sidecar)
+        if not targets:
+            return []
+        with file_transaction(targets, protected=protected) as staged:
+            if recipe_requested:
+                _validate_shared_recipe(ds, identity_path,
+                                        "raw" if output is None or fmt in _RAW_ONLY_FORMATS else content,
+                                        filter_mode=filter_mode, include_output=output is None)
+            if output is not None and not recipe_requested and existing_metadata_sidecar_path(output).exists():
+                raise ValueError(
+                    f"An existing processing recipe would become stale: {sidecar}. "
+                    "Include a new recipe or choose a different output filename.")
+            _save_processed(ds, data_path=staged[output] if output is not None else None,
+                            metadata_dir=staged[sidecar].parent if output is None else metadata_dir,
+                            **options)
+        return targets + ([sidecar] if preserve else [])

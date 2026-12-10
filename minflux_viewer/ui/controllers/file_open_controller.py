@@ -11,6 +11,7 @@ from minflux_viewer.core import formats as _formats
 from minflux_viewer.core.open_resolution import by_extension
 from minflux_viewer.core.open_resolution import report as _report_open
 from minflux_viewer.ui.common.background_tasks import BackgroundTask
+from minflux_viewer.ui.common.msr_install import install_direct_acquisition as _install_direct_msr
 from minflux_viewer.ui.common.qt_lifecycle import gui_action
 from minflux_viewer.ui.controllers.window_support import (
     _FMT_LOADERS,
@@ -44,18 +45,12 @@ def _open_dialog(self: MainWindow) -> None:
 
 
 def _open_msr_dialog(self: MainWindow, msr_path: str) -> None:
-    """Hand an ``.msr`` file to the MSR Reader plugin (drag-drop entry point).
+    """Parse once, then use the vendor-file opening preference.
 
-        **Every** ``.msr`` opens in the MSR reader — including image-only files
-        with no MINFLUX data. Their OBF image series are viewable from the reader
-        (right-click a Series node › *Preview* / *Open as image*, or select them in
-        *Datasets / Fields included…* and *Open in MINFLUX viewer*).
-
-        ...except one we wrote ourselves. The reader exists to ask which
-        datasets to import, how to align the channels and whether to map a
-        confocal image; our own file already answers all three, and the saved
-        state would override the answers anyway. The reader stays reachable
-        from the Plugins menu for these files.
+        Saved application files always restore their recorded state directly.
+        Vendor Direct opens complete datasets at recorded coordinates, one
+        overlay per file, or the image viewer for an image-only file. Reader
+        opens the parsed acquisition workspace without registering datasets.
 
         **The file is read once.** It is parsed in the background *before* the
         route is chosen, because both routes need that parse; the reader then
@@ -69,11 +64,13 @@ def _open_msr_dialog(self: MainWindow, msr_path: str) -> None:
     from minflux_viewer.ui.dialogs.msr_import_dialog import open_msr
 
     name = Path(msr_path).name
-    prefs = self._state.prefs
+    import copy
+    prefs = copy.deepcopy(self._state.prefs)
+    direct = prefs.get("file", {}).get("msr_open_mode", "reader") == "direct"
     # Set by the worker before the restore starts, read on the GUI thread once
     # the task has ended: a failure after it is a failed restore of our own
     # file, one before it a file the reader should show the error for.
-    restoring = {"ours": False}
+    restoring = {"ours": False, "parsed": False}
 
     def work(report):
         report(f"Reading {name}")
@@ -81,11 +78,13 @@ def _open_msr_dialog(self: MainWindow, msr_path: str) -> None:
         # and written on the GUI thread; list.append is all this is.
         messages: list[str] = []
         parsed = parse_general(msr_path, str(Path(msr_path).parent), log=messages.append)
-        if not parsed_has_viewer_state(parsed):
+        restoring["parsed"] = True
+        ours = parsed_has_viewer_state(parsed)
+        if not ours and not direct:
             return parsed, None, messages
-        restoring["ours"] = True
-        report(f"Restoring {name}")
-        return None, datasets_from_parsed(parsed, msr_path, prefs=prefs,
+        restoring["ours"] = ours
+        report(f"{'Restoring' if ours else 'Opening'} {name}")
+        return parsed, datasets_from_parsed(parsed, msr_path, prefs=prefs,
                                           log=messages.append), messages
 
     def done(result) -> None:
@@ -96,9 +95,12 @@ def _open_msr_dialog(self: MainWindow, msr_path: str) -> None:
             _report_open("OPENED", name, "in the MSR reader")
             open_msr(msr_path, self._state, parent=self, parsed=parsed, parse_log=messages)
             return
-        self._state.log(f"Opening '{name}': MINFLUX Viewer .msr, "
-                        "restoring its saved processing state.")
-        self._on_viewer_msr_loaded(datasets, name, msr_path, messages=messages)
+        if restoring["ours"]:
+            self._state.log(f"Opening '{name}': MINFLUX Viewer .msr, "
+                            "restoring its saved processing state.")
+            self._on_viewer_msr_loaded(datasets, name, msr_path, messages=messages)
+        else:
+            _install_direct_msr(self, datasets, parsed, msr_path, messages)
 
     decision = _current_decision(self, msr_path)
 
@@ -107,6 +109,8 @@ def _open_msr_dialog(self: MainWindow, msr_path: str) -> None:
             return
         if restoring["ours"]:
             self._on_msr_open_failed(name, message)
+        elif restoring["parsed"]:
+            _load_failed_after_open(self, name, message)
         else:
             # Not readable as OBF: the content may be another known kind
             # (rule 3); otherwise the reader shows the parse error.
@@ -159,26 +163,19 @@ def _on_viewer_msr_loaded(self: MainWindow, datasets, name: str, path: str,
     # group is rebuilt here rather than left as unrelated datasets. The ids
     # are re-minted per open: the saved one identified the group inside the
     # file, not across sessions.
-    group = f"msr:{Path(path).resolve()}"
-    multi = len(datasets) > 1
     try:
-        for order, ds in enumerate(datasets):
-            if multi and ds.state.get("overlay_id"):
-                ds.state["overlay_id"] = group
-                ds.state["render_group_id"] = group
-                ds.state.setdefault("overlay_index", order)
-                ds.state.setdefault("overlay_order", order)
-            self._state.add_dataset(ds)
+        from minflux_viewer.ui.common.msr_install import install_datasets
+        imported, existing = install_datasets(self._state, self, datasets, path, restore=True)
     except Exception as exc:  # noqa: BLE001 - Qt callback boundary
         # As for any other dataset whose add fails: its record and one error.
         self._on_msr_open_failed(name, str(exc))
         return
-    _report_open("OPENED", name, f"MINFLUX Viewer .msr, {len(datasets)} dataset(s)")
+    _report_open("OPENED", name, f"MINFLUX Viewer .msr, {len(imported)} dataset(s), {len(existing)} already open")
     # Open Recent is recorded by add_dataset from dataset.file.recent_path,
     # which load_viewer_msr sets to the source .msr -- there is deliberately
     # no second call here.
     self._status_label.setText(
-        f"Opened {name}: {len(datasets)} dataset(s), saved state restored.")
+        f"Opened {name}: {len(imported)} dataset(s), {len(existing)} already open; saved state restored for new datasets.")
 
 
 def _on_msr_open_failed(self: MainWindow, name: str, message: str) -> None:
@@ -794,6 +791,27 @@ def _run_route(self: MainWindow, path: str, spec) -> None:
         if action is _formats.OpenAction.SEQUENCE_VIEWER:
             self._open_sequence_file(path)
             return
+        if action is _formats.OpenAction.METADATA_VIEWER:
+            import json
+
+            from minflux_viewer.plugins.msr_reader.json_view_dialog import JsonViewDialog
+
+            @gui_action("View MSR metadata")
+            def show_metadata(owner):
+                succeeded = False
+                try:
+                    document = json.loads(Path(path).read_text(encoding="utf-8"))
+                    window = JsonViewDialog(p.name, document)
+                    from minflux_viewer.ui.common.modeless import show_modeless
+                    show_modeless(window, owner)
+                    _report_open("OPENED", p.name, "in the metadata viewer")
+                    succeeded = True
+                finally:
+                    if not succeeded:
+                        _report_open("FAILED", p.name, "opening the MSR metadata viewer")
+
+            show_metadata(self)
+            return
     # Datasets and tables: the loader of the format resolved above. A content
     # that contradicts the extension was already resolved by
     # ``core.open_resolution`` before this point.
@@ -1248,12 +1266,12 @@ def _load_mbm_companion(self: MainWindow, path: str) -> None:
     self._state.log(f"Opening MBM companion: {path}", "INFO")
     content = _opened_by_content(self, path)
     def work(report):
-        from minflux_viewer.core.mbm_file import read_mbm_points
+        from minflux_viewer.core.mbm_file import read_mbm_companion
         from minflux_viewer.plugins.msr_reader.beads_drift import extract_bead_drift
         report(f"Reading {name}")
-        points = read_mbm_points(path, content=content)
-        beads = extract_bead_drift(points, {}, [])
-        return points, beads
+        points, metadata = read_mbm_companion(path, content=content)
+        beads = extract_bead_drift(points, metadata.get("points_by_gri"), metadata.get("used"))
+        return points, beads, metadata
     task = BackgroundTask(
         work, description=f"Loading {name}", category="load"
     )
@@ -1270,7 +1288,7 @@ def _load_mbm_companion(self: MainWindow, path: str) -> None:
 def _on_mbm_companion_loaded(self: MainWindow, name: str, result) -> None:
     if self._is_shutting_down:
         return
-    points, beads = result
+    points, beads, metadata = result
     if not beads:
         msg = (f"'{name}' is an MBM bead table but carries no usable bead "
                    "traces (no gri / xyz / tim rows).")
@@ -1285,7 +1303,8 @@ def _on_mbm_companion_loaded(self: MainWindow, name: str, result) -> None:
     # region box to draw the beads against.
     try:
         win = MbmInfoWindow(
-            name, beads, data_bounds_nm=None, prefs=self._state.prefs)
+            name, beads, data_bounds_nm=None, acquisition_rois=metadata.get("acquisition_rois", ()),
+            prefs=self._state.prefs)
         show_modeless(win, self)
     except (KeyError, IndexError, RuntimeError, TypeError, ValueError) as exc:
         _load_failed_after_open(self, name, f"showing its beads: {exc}")

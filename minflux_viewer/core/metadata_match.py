@@ -16,11 +16,10 @@ Three signals, strongest first, all of which already exist:
     ``.mat``/``.npy``/``.csv``/``.json`` data file cannot carry it, so the
     *sidecar* is the only way it reaches such a dataset.
 
-``data_file``
-    The filename the sidecar was written beside. Exactly what "the sidecar next
-    to this data" means, and it is in every sidecar ever written, including
-    those predating the did. Compared by **name**, not path, because that is
-    all the sidecar records — so it still matches after the pair is moved.
+``data_stem`` (or ``data_file`` in older recipes)
+    The physical file's stem, independent of output format. Old recipes retain
+    their exact-filename matching. Neither records a directory, so the pair can
+    move together. A friendly display label alone cannot establish a stem match.
 
 ``acquisition.date``
     The instrument timestamp. Survives renaming and copying, and unlike the
@@ -92,7 +91,7 @@ def sidecar_identity(meta: dict | None) -> dict[str, str]:
     acquisition = acquisition if isinstance(acquisition, dict) else {}
     return {
         MATCH_DID: _text(meta.get("msr_dataset_did")),
-        MATCH_DATA_FILE: _text(meta.get("data_file")).casefold(),
+        MATCH_DATA_FILE: _text(meta.get("data_stem") or meta.get("data_file")).casefold(),
         MATCH_ACQUISITION: _text(acquisition.get("date")),
     }
 
@@ -118,6 +117,15 @@ def dataset_identity(ds: Any) -> dict[str, Any]:
         MATCH_DATA_FILE: names,
         MATCH_ACQUISITION: _text(metadata.get("acquisition_date")),
     }
+
+
+def _data_name_matches(meta: dict, ds) -> bool:
+    stem = _text(meta.get("data_stem")).casefold()
+    if stem:
+        file_info = getattr(ds, "file", None)
+        names = (getattr(file_info, "name", None), getattr(file_info, "recent_path", None))
+        return any(Path(str(name)).stem.casefold() == stem for name in names if name)
+    return _text(meta.get("data_file")).casefold() in dataset_identity(ds)[MATCH_DATA_FILE]
 
 
 #: ``ds.metadata`` key listing the identity keys (``msr_dataset_did``,
@@ -294,8 +302,7 @@ def acquisition_record_match(meta: dict | None, ds: Any,
     if time_agrees:
         return RecordMatch(MATCH_ACQUISITION, describe_match(MATCH_ACQUISITION))
 
-    name = want[MATCH_DATA_FILE]
-    if name and name in dataset_identity(ds)[MATCH_DATA_FILE]:
+    if _data_name_matches(meta, ds):
         return RecordMatch(MATCH_DATA_FILE,
                            "matched by file name only - the data carry no acquisition "
                            "ID or time to check it against")
@@ -316,7 +323,7 @@ def match_kind(meta: dict | None, ds: Any) -> str | None:
             continue
         held = have.get(kind)
         if kind == MATCH_DATA_FILE:
-            if wanted in (held or set()):
+            if _data_name_matches(meta or {}, ds):
                 return kind
         elif held and held == wanted:
             return kind

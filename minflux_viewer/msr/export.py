@@ -77,21 +77,38 @@ def canonical_dataset(
     mbm: np.ndarray | None,
     mbm_meta: dict | None,
     source_zarr=None,
+    materialize: bool = True,
 ):
-    """Normalize source mfx once, then expose it to ``save_processed``."""
+    """Normalize source mfx; raw exporters can omit the display materialization."""
     _validate_mfx_source(mfx)
-    from minflux_viewer.core.loader_format_readers import load_from_mfx_array
-
-    # Export is raw and must not depend on the user's valid-only display
-    # preference.  mfx_raw is always built from all source rows, and that is
-    # what the writers read; the preference only controls the temporary
-    # materialization, so it is pinned here rather than inherited.
-    ds = load_from_mfx_array(
-        np.asarray(mfx),
-        name=name,
-        folder=folder,
-        prefs={"data": {"only_valid_locs": False}},
+    from ..core.dataset import (
+        AttributeComponent,
+        FileInfo,
+        MinfluxDataset,
+        _default_mfx_meta,
+        _default_mfx_roles,
     )
+    from ..core.loader_normalization import _normalize_mfx_attrs
+
+    # The same normalizer as the viewer, without materializing a display,
+    # derived attributes or last-iteration copies that no raw writer uses.
+    if materialize:
+        from ..core.loader_format_readers import load_from_mfx_array
+
+        ds = load_from_mfx_array(mfx, name=name, folder=folder,
+                                 prefs={"data": {"only_valid_locs": False}})
+    else:
+        from ..core.loader_format_readers import _flat_iteration_count
+
+        attrs, rows, iterations, version, detail = _normalize_mfx_attrs(
+            np.asarray(mfx), load_all_itr=True)
+        ds = MinfluxDataset(file=FileInfo(name=name, folder=folder))
+        ds.components.mfx_raw = attrs
+        ds.components.mfx = AttributeComponent(
+            attrs, roles=_default_mfx_roles(attrs), meta=_default_mfx_meta(attrs))
+        ds.metadata.update(source_version=version, source_version_detail=detail,
+                           raw_num_loc=int(mfx.shape[0]),
+                           raw_num_itr=_flat_iteration_count(attrs.get("itr")) or iterations)
     if mbm is not None and np.asarray(mbm).size:
         _validate_mbm_source(mbm)
         from ..core.dataset import AttributeComponent
@@ -102,7 +119,7 @@ def canonical_dataset(
         meta = dict(mbm_meta or {})
         if meta.get("points_by_gri"):
             ds.metadata["mbm_points_by_gri"] = meta["points_by_gri"]
-        if meta.get("used"):
+        if meta.get("used") is not None:
             ds.metadata["mbm_used"] = meta["used"]
     if source_zarr is not None:
         from ..core.minflux_zarr import capture_native_zarr_metadata
@@ -119,7 +136,7 @@ def _planned_paths(
     has_mfx: bool,
     has_mbm: bool,
 ) -> list[Path]:
-    from ..core.save import _EXT
+    from ..core.save import _EXT, metadata_sidecar_path
 
     paths: list[Path] = []
     for fmt in formats:
@@ -129,28 +146,28 @@ def _planned_paths(
                 paths.append(out_dir / f"{base_name}{suffix}")
             continue
         if has_mfx:
-            paths.append(out_dir / f"{base_name}_mfx{suffix}")
+            path = out_dir / f"{base_name}_mfx{suffix}"
+            paths.append(path)
+            if fmt in {"mat", "npy", "json", "csv"}:
+                paths.append(metadata_sidecar_path(path))
         if has_mbm:
             paths.append(out_dir / f"{base_name}_mbm{suffix}")
-    return paths
+    return list(dict.fromkeys(paths))
 
 
 #: Relative cost of writing one dataset in each format, used **only** to keep
-#: the export progress reading honest. Counting one tick per dataset made the
-#: bar sit at a single value for nearly the whole run: measured on a synthetic
-#: 26-column canonical array (200 k / 1 M rows, ratios stable across both),
-#: taking the NumPy write as 1 -- npy 1, msr 2.5, zarr 4-10, mat 20-24,
-#: csv 23-29, json 51-67. Every writer scales close to linearly with row count,
-#: so a weight times the row count predicts the share of the run each write is.
+#: the export progress reading honest. Recalibrated after the column-based
+#: writers on finite synthetic arrays (200 k / 400 k rows). NumPy is 1;
+#: compression, NaNs, startup and disk speed still change actual timings.
 FORMAT_WORK_WEIGHT: dict[str, float] = {
     "npy": 1.0,
     "msr": 2.5,
     "zarr": 6.0,
     "zarr_zip": 7.0,
     "hdf5": 3.0,
-    "mat": 22.0,
-    "csv": 25.0,
-    "json": 55.0,
+    "mat": 20.0,
+    "csv": 50.0,
+    "json": 35.0,
 }
 #: Weight for a format not measured above -- between mat and npy, so an
 #: unlisted writer neither dominates nor vanishes from the reading.
@@ -201,9 +218,15 @@ def export_arrays(
     *,
     mbm_meta: dict | None = None,
     source_zarr=None,
+    prepared_dataset=None,
     overwrite: bool = False,
     on_format=None,
+    on_format_start=None,
     on_prepared=None,
+    on_output=None,
+    on_shared=None,
+    preserve_recipe: bool = False,
+    check_cancelled=None,
 ) -> list[str]:
     """Export parsed MSR components through the canonical File > Save writers.
 
@@ -224,7 +247,13 @@ def export_arrays(
     """
     del json_chunk_rows  # compatibility argument; the canonical writer owns JSON policy
 
-    from ..core.save import DATA_FORMATS, save_processed, write_raw_array
+    from ..core.save import (
+        DATA_FORMATS,
+        compatible_shared_recipe,
+        metadata_sidecar_path,
+        save_processed,
+        write_raw_array,
+    )
 
     normalized_formats: list[str] = []
     for value in formats:
@@ -259,35 +288,52 @@ def export_arrays(
     )
     if len({str(path.resolve()) for path in planned}) != len(planned):
         raise ValueError("MSR export produced duplicate output paths; choose a unique dataset name.")
-    if not overwrite:
-        existing = [path for path in planned if path.exists()]
-        if existing:
-            joined = ", ".join(str(path) for path in existing)
-            raise FileExistsError(
-                f"Refusing to overwrite existing MSR export file(s): {joined}. "
-                "Choose another output folder/name or pass overwrite=True."
-            )
-
     ds = None
     if has_mfx:
-        ds = canonical_dataset(
+        ds = prepared_dataset if prepared_dataset is not None else canonical_dataset(
             mfx_arr,
             name=f"{base_name}.msr",
             folder=str(out_root),
             mbm=mbm_arr if has_mbm else None,
             mbm_meta=mbm_meta,
             source_zarr=source_zarr,
+            materialize=False,
         )
+    shared = set()
+    if has_mfx and {"mat", "npy", "json", "csv"}.intersection(normalized_formats):
+        target = out_root / f"{base_name}_mfx.npy"
+        if compatible_shared_recipe(ds, target):
+            shared.add(str(metadata_sidecar_path(target)))
+    if not overwrite:
+        existing = [path for path in planned if path.exists() and str(path) not in shared]
+        if existing:
+            joined = ", ".join(str(path) for path in existing)
+            raise FileExistsError(
+                f"Refusing to overwrite existing MSR export file(s): {joined}. "
+                "Choose another output folder/name or pass overwrite=True."
+            )
     if on_prepared is not None:
         on_prepared()
 
     written: list[str] = []
+
+    def _written(paths):
+        paths = [str(path) for path in paths if str(path) not in written]
+        written.extend(paths)
+        if on_shared is not None:
+            on_shared([path for path in paths if path in shared])
+        if on_output is not None:
+            on_output([path for path in paths if path not in shared])
 
     def _done(fmt: str) -> None:
         if on_format is not None:
             on_format(fmt)
 
     for fmt in normalized_formats:
+        if check_cancelled is not None:
+            check_cancelled()
+        if on_format_start is not None:
+            on_format_start(fmt)
         if fmt == "zarr":
             paths = save_processed(
                 ds,
@@ -296,7 +342,7 @@ def export_arrays(
                 content="raw",
                 include={"attrs": True, "derived": True, "recipe": True},
             )
-            written.extend(str(path) for path in paths)
+            _written(paths)
             log(f"[zarr] wrote {paths[0]} (self-contained MINFLUX Viewer store)")
             _done(fmt)
             continue
@@ -308,7 +354,7 @@ def export_arrays(
                 content="raw",
                 include={"attrs": True, "derived": False, "recipe": False},
             )
-            written.extend(str(path) for path in paths)
+            _written(paths)
             log(f"[msr] wrote {paths[0]}")
             _done(fmt)
             continue
@@ -319,19 +365,22 @@ def export_arrays(
                 data_path=out_root / f"{base_name}_mfx",
                 fmt=fmt,
                 content="raw",
-                include={"attrs": True, "derived": False, "recipe": False},
+                include={"attrs": True, "derived": False, "recipe": True},
+                preserve_recipe=preserve_recipe,
             )
-            written.extend(str(path) for path in paths)
+            _written(paths)
             log(f"[{fmt}] wrote {paths[0]}")
 
         if has_mbm:
+            if check_cancelled is not None:
+                check_cancelled()
             mbm_path = write_raw_array(
                 out_root / f"{base_name}_mbm",
                 fmt,
                 mbm_arr,
                 root="mbm",
             )
-            written.append(str(mbm_path))
+            _written([mbm_path])
             log(f"[{fmt}] wrote {mbm_path}")
 
         _done(fmt)

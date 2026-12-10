@@ -11,10 +11,7 @@ browsing.
 
 from __future__ import annotations
 
-import sys
-
 import numpy as np
-import pytest
 
 from minflux_viewer.core import loader
 
@@ -110,13 +107,7 @@ def test_mfx_filter_mask_broadcasts_cfr_across_browse_iterations():
     assert 0 < int(fmask.sum()) < fmask.size       # not zeroed out by cfr==0
 
 
-def test_histogram_auto_switches_to_effective_iteration(qapp):
-    try:
-        from PyQt6.QtWidgets import QApplication
-    except Exception:
-        pytest.skip("PyQt6 not available")
-    app = QApplication.instance() or QApplication(sys.argv)  # noqa: F841
-
+def test_histogram_auto_switches_to_effective_iteration(qtbot):
     from minflux_viewer.core.app_state import AppState
     from minflux_viewer.ui.plots.histogram_window import HistogramWindow
 
@@ -126,6 +117,7 @@ def test_histogram_auto_switches_to_effective_iteration(qapp):
     state.add_dataset(ds)
 
     win = HistogramWindow(state, dataset_idx=0)
+    qtbot.addWidget(win)
     try:
         win._attr_combo.setCurrentText("efo")     # a normal attribute first
         win._attr_combo.setCurrentText("cfr")     # toggling to cfr auto-switches
@@ -137,13 +129,7 @@ def test_histogram_auto_switches_to_effective_iteration(qapp):
         win.close()
 
 
-def test_filter_edit_on_cfr_displays_effective_iteration(qapp):
-    try:
-        from PyQt6.QtWidgets import QApplication
-    except Exception:
-        pytest.skip("PyQt6 not available")
-    app = QApplication.instance() or QApplication(sys.argv)  # noqa: F841
-
+def test_filter_edit_on_cfr_displays_effective_iteration(qtbot):
     from minflux_viewer.core.app_state import AppState
     from minflux_viewer.ui.plots.histogram_window import HistogramWindow
 
@@ -153,6 +139,7 @@ def test_filter_edit_on_cfr_displays_effective_iteration(qapp):
     state.add_dataset(ds)
 
     win = HistogramWindow(state, dataset_idx=0)
+    qtbot.addWidget(win)
     try:
         # Open in a non-effective state first (default last view, efo).
         win._attr_combo.setCurrentText("efo")
@@ -167,13 +154,7 @@ def test_filter_edit_on_cfr_displays_effective_iteration(qapp):
         win.close()
 
 
-def test_filter_edit_survives_manual_iteration_browse_and_reports_state(qapp):
-    try:
-        from PyQt6.QtWidgets import QApplication
-    except Exception:
-        pytest.skip("PyQt6 not available")
-    app = QApplication.instance() or QApplication(sys.argv)  # noqa: F841
-
+def test_filter_edit_survives_manual_iteration_browse_and_reports_state(qtbot):
     from minflux_viewer.core.app_state import AppState
     from minflux_viewer.ui.plots.histogram_window import HistogramWindow
 
@@ -184,6 +165,7 @@ def test_filter_edit_survives_manual_iteration_browse_and_reports_state(qapp):
     callbacks = []
 
     win = HistogramWindow(state, dataset_idx=0)
+    qtbot.addWidget(win)
     try:
         win.start_filter_edit(
             attr="cfr",
@@ -215,13 +197,7 @@ def test_filter_edit_survives_manual_iteration_browse_and_reports_state(qapp):
         win.close()
 
 
-def test_filter_dialog_update_and_finish_copy_histogram_controls(qapp):
-    try:
-        from PyQt6.QtWidgets import QApplication
-    except Exception:
-        pytest.skip("PyQt6 not available")
-    app = QApplication.instance() or QApplication(sys.argv)  # noqa: F841
-
+def test_filter_dialog_update_and_finish_copy_histogram_controls(qtbot):
     from minflux_viewer.core.app_state import AppState
     from minflux_viewer.ui.dialogs.filter_dialog import (
         _COL_ATTR,
@@ -236,6 +212,7 @@ def test_filter_dialog_update_and_finish_copy_histogram_controls(qapp):
     state = AppState()
     state.add_dataset(ds)
     hist = HistogramWindow(state, dataset_idx=0)
+    qtbot.addWidget(hist)
 
     class _MainWindow:
         _histogram_windows = {}
@@ -244,6 +221,7 @@ def test_filter_dialog_update_and_finish_copy_histogram_controls(qapp):
             return hist
 
     dialog = FilterDialog(state, dataset_idx=0)
+    qtbot.addWidget(dialog)
     dialog._main_window = lambda: _MainWindow()
     try:
         dialog._add_row(
