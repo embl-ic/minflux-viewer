@@ -724,9 +724,9 @@ for the experimental, script-only writer. Ordinary outputs include a
 processing recipe; Zarr embeds processing. No overlay siblings or external images
 are implicitly gathered. Zarr requires `content="raw"`. Snapshot `filter_mode`
 is `"flag"` (keep rows) or `"apply"` (drop filtered rows). Saving never overwrites
-an existing data file, directory or sibling recipe. For NPY, MAT, JSON and CSV,
-a data file or recipe that another program creates while the save runs is
-refused too; the Zarr formats check only before writing. Caller owns detached data
+an existing data file, directory or sibling recipe, including a destination
+another program creates while the save runs. This applies to every supported
+output format, including Zarr stores and packages. Caller owns detached data
 during the call; synchronous I/O is not an automatic snapshot of live GUI state.
 
 ```python

@@ -34,6 +34,10 @@
   script runs are shown by the GUI thread (when it next processes events, at
   the latest after the script returns) instead of being written into the window
   from the worker thread.
+- Zarr saves requested without overwriting now refuse files, folders and links
+  created at the destination during the save. Single-dataset stores, projects
+  and sealed packages preserve the other writer's data; extraction also refuses
+  late destinations.
 
 - MSR exports preserve acquisition dates and recorded used-bead selections in
   Viewer Zarr. Flat localization tables have portable processing sidecars with

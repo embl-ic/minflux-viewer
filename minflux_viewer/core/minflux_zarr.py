@@ -22,6 +22,8 @@ from typing import Any
 
 import numpy as np
 
+from .file_transactions import publish_new, publish_new_directory
+
 FORMAT_ID = "org.minflux-viewer.dataset"
 SCHEMA_VERSION = "1.0.0"
 PROJECT_FORMAT_ID = "org.minflux-viewer.project"
@@ -933,6 +935,15 @@ def update_minflux_zarr_viewer(
 ZIP_SUFFIX = ".zarr.zip"
 
 
+def _resolve_output_path(path: Path, *, overwrite: bool) -> Path:
+    """Keep a no-overwrite output's final name, including late links/junctions."""
+    if overwrite:
+        return path.resolve()
+    if os.path.lexists(path):
+        raise FileExistsError(f"Refusing to overwrite existing output: {path}")
+    return path.parent.resolve() / path.name
+
+
 def is_zipped_store(path) -> bool:
     """True for a sealed ``.zarr.zip`` package."""
     return str(path).lower().endswith(ZIP_SUFFIX)
@@ -985,8 +996,7 @@ def unpack_minflux_zarr(zip_path, out_dir=None) -> Path:
         raise MinfluxZarrError(f"Not a zipped Zarr package: '{source.name}'.")
     name = source.name[:-len(ZIP_SUFFIX)] + ".zarr" if is_zipped_store(source)         else source.stem
     target = Path(out_dir) / name if out_dir else source.with_name(name)
-    if target.exists():
-        raise FileExistsError(f"Refusing to overwrite existing store: {target}")
+    target = _resolve_output_path(target, overwrite=False)
 
     temp = target.with_name(f".{target.name}.tmp-{uuid.uuid4().hex}")
     try:
@@ -1000,7 +1010,7 @@ def unpack_minflux_zarr(zip_path, out_dir=None) -> Path:
                         "than repacking and its contents are ambiguous.")
                 seen.add(info.filename)
             archive.extractall(temp)
-        os.replace(temp, target)
+        publish_new_directory(temp, target)
     finally:
         if temp.exists():
             shutil.rmtree(temp, ignore_errors=True)
@@ -1033,7 +1043,7 @@ def write_minflux_zarr_package(
     target = Path(path)
     if not target.name.lower().endswith(ZIP_SUFFIX):
         target = target.with_name(target.name + ZIP_SUFFIX)
-    target = target.resolve()
+    target = _resolve_output_path(target, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() and not overwrite:
         raise FileExistsError(f"Refusing to overwrite existing package: {target}")
@@ -1056,7 +1066,10 @@ def write_minflux_zarr_package(
                 image_specs=image_specs,
             )
         packed = pack_minflux_zarr(store, staging / target.name)
-        os.replace(packed, target)
+        if overwrite:
+            os.replace(packed, target)
+        else:
+            publish_new(packed, target)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return target
@@ -1075,13 +1088,13 @@ def write_minflux_zarr(
     target = Path(path)
     if target.suffix.lower() != ".zarr":
         target = target.with_suffix(".zarr")
-    target = target.resolve()
+    target = _resolve_output_path(target, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() and not overwrite:
         raise FileExistsError(f"Refusing to overwrite existing Zarr store: {target}")
     if target.exists() and not target.is_dir():
         raise ValueError(f"Zarr output path exists and is not a directory: {target}")
-    if target.exists() and viewer_only:
+    if overwrite and target.exists() and viewer_only:
         return update_minflux_zarr_viewer(
             ds, target, roi_records=roi_records, image_specs=image_specs,
         )
@@ -1095,6 +1108,9 @@ def write_minflux_zarr(
         )
         _write_image_manifest(temp, image_records)
         _validate_store(temp)
+        if not overwrite:
+            publish_new_directory(temp, target)
+            return target
         if target.exists():
             backup = target.with_name(f".{target.name}.backup-{uuid.uuid4().hex}")
             os.replace(target, backup)
@@ -1298,13 +1314,13 @@ def write_minflux_zarr_project(
     target = Path(path)
     if target.suffix.lower() != ".zarr":
         target = target.with_suffix(".zarr")
-    target = target.resolve()
+    target = _resolve_output_path(target, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() and not overwrite:
         raise FileExistsError(f"Refusing to overwrite existing Zarr project: {target}")
     if target.exists() and not target.is_dir():
         raise ValueError(f"Zarr output path exists and is not a directory: {target}")
-    if target.exists() and viewer_only:
+    if overwrite and target.exists() and viewer_only:
         return update_minflux_zarr_project_viewer(
             datasets,
             target,
@@ -1363,6 +1379,9 @@ def write_minflux_zarr_project(
             image_records=image_records,
         )
         _validate_project(temp)
+        if not overwrite:
+            publish_new_directory(temp, target)
+            return target
         if target.exists():
             backup = target.with_name(f".{target.name}.backup-{uuid.uuid4().hex}")
             os.replace(target, backup)

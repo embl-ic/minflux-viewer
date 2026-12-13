@@ -178,6 +178,14 @@ and is reattached to the session ROI store with the new dataset index on load.
 - A complete replacement is transactional at directory level: write and validate a
   same-filesystem temporary store, move an existing target aside, replace it, then
   remove the backup. A failed replacement restores the previous store.
+- With `overwrite=False`, complete dataset/project stores and sealed packages
+  refuse any destination created during the save, without backing it up or
+  deleting its contents. A link or junction at the output name is also refused.
+  Windows uses non-replacing rename. POSIX directory publication briefly reserves
+  an empty directory before renaming the prepared store over that reservation;
+  if it is populated meanwhile, publication fails and its contents remain intact.
+  Extraction through `unpack_minflux_zarr` uses the same directory publication.
+  This does not exclude other programs that themselves replace existing paths.
 - A processing-only overwrite first recomputes SHA-256 fingerprints from the actual
   stored and in-memory canonical MFX/MBM/search components and native metadata. The
   stored digest is also checked for external raw-chunk changes. The update is refused

@@ -65,6 +65,30 @@ def publish_new(stage: Path, target: Path) -> None:
         os.unlink(stage)
 
 
+def publish_new_directory(stage: Path, target: Path) -> None:
+    """Publish a prepared directory without replacing another writer's output.
+
+    Windows rename refuses an existing name atomically. POSIX rename can replace
+    an empty directory, so first reserve the name with mkdir, then replace only
+    that empty reservation. A failed publication removes only an empty directory:
+    data another writer puts in the reservation is never recursively deleted.
+    The POSIX reservation is briefly visible as an empty directory. This does not
+    exclude a program that itself removes or replaces existing destinations.
+    """
+    if _RENAME_REFUSES_EXISTING:
+        os.rename(stage, target)
+        return
+    target.mkdir(mode=0o700)
+    published = False
+    try:
+        os.rename(stage, target)
+        published = True
+    finally:
+        if not published:
+            with suppress(OSError):
+                target.rmdir()
+
+
 @contextmanager
 def destination_locks(paths: Iterable[Path]) -> Iterator[None]:
     """Serialize resolved file/directory destinations in this process only."""
@@ -93,7 +117,8 @@ def file_transaction(paths: Iterable[Path], *, protected: Iterable[Path] = (),
     with :func:`publish_new`, which refuses atomically a destination that another
     process creates at the last moment (members already published are then
     rolled back). Names are not reserved while the members are prepared. The
-    Zarr store and package writers publish by other means and are not covered.
+    Zarr packages reuse :func:`publish_new`; directory stores use
+    :func:`publish_new_directory` and their own staging/cleanup.
     """
     originals = list(paths)
     resolved = {path: path.resolve() for path in originals}
