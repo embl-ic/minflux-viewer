@@ -119,26 +119,22 @@ _XY_ORIGIN_OPTIONS = [
 ]
 
 # Save/Export — file formats offered (Preferences > Data, and the Save dialog).
-# From the one registry, in its order; ``.msr`` gets its own row below with a
-# disclaimer, so it is excluded from the inline checkbox row here. Formats whose
+# From the one registry, in its order. Formats whose
 # writer is kept but whose menu entry was withdrawn (``offered=False``) must not
 # appear: ticking one here could not put it back in any menu.
 _EXPORT_FORMATS = [(spec.extensions[0], spec.key)
-                   for spec in _formats.offered_save_formats() if spec.key != "msr"]
+                   for spec in _formats.offered_save_formats()]
 
 #: How the Preferences page groups the offered formats: one row per
-#: recommendation, sharing the sentence beneath it. ``.zarr`` and ``.msr`` stand
-#: alone because each says something the others do not.
-_EXPORT_FORMAT_ROWS = (("zarr",), ("mat", "npy"), ("json", "csv"), ("msr",))
+#: recommendation. Zarr has its own row as the application format.
+_EXPORT_FORMAT_ROWS = (("zarr",), ("mat", "npy"), ("json", "csv"))
 #: Preferences is the one place that spells out the storage library and the
 #: vendor; the menus keep the shorter names.
 _PREF_FORMAT_NAMES = {
     "zarr": "Zarr v2 (.zarr)",
     "csv": "Spreadsheet (.csv)",
-    "msr": "Abberior Imspector (.msr)",
 }
-#: A fresh installation's ticked set. ``msr`` is absent: the writer is
-#: reverse-engineered, so it is opt-in.
+#: A fresh installation's ticked set.
 _EXPORT_FORMAT_DEFAULTS = _formats.default_save_formats()
 
 _MBM_TRANSFORM_TYPES = [
@@ -664,7 +660,13 @@ class PreferencesDialog(QDialog):
         # the format registry, so they cannot drift from the menus.
         label_row = QHBoxLayout()
         label_row.addSpacing(18)
-        label_row.addWidget(QLabel("Enabled formats:"))
+        formats_label = QLabel("Enabled formats:")
+        # .msr has no checkbox; why is hover help like every format's own text.
+        formats_label.setToolTip(
+            "Formats offered by File > Save As and Save / export data.\n\n"
+            + _formats.spec_for("msr").blurb)
+        self._export_formats_label = formats_label
+        label_row.addWidget(formats_label)
         label_row.addStretch()
         root.addLayout(label_row)
         self._export_format_checks: dict[str, QCheckBox] = {}

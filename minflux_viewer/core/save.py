@@ -223,7 +223,9 @@ def _validate_shared_recipe(ds, output: Path, content: str, *,
                             filter_mode: str = "flag", include_output: bool = False) -> None:
     """Different acquisitions or raw/baked states cannot share one recipe stem."""
     checked = set()
-    for extension in set(_EXT.values()) - {".zarr", ".zarr.zip"}:
+    # Existing MSR recipes still need protection after withdrawing its writer.
+    extensions = set(_EXT.values()) | set(_formats.spec_for("msr").extensions)
+    for extension in extensions - {".zarr", ".zarr.zip"}:
         sibling = output.with_name(output.stem + extension)
         if (sibling == output and not include_output) or not sibling.is_file():
             continue
@@ -1226,9 +1228,7 @@ def _save_processed(
         the set can be recognised again. Ignored by the self-contained formats,
         which hold every channel themselves.
     log :
-        Optional ``log(message)``. Currently used by the ``.msr`` writer to say
-        which container it produced -- reusing the source measurement (opens in
-        Imspector) or the minimal one (this viewer only).
+        Optional ``log(message)`` callback.
     """
     include = include or {}
     inc_attrs = bool(include.get("attrs", True))
@@ -1289,18 +1289,6 @@ def _save_processed(
                 image_specs=image_specs,
                 name=project_name,
             )
-        elif fmt == "msr":
-            # Our OBF/MFXDTA writer. When the datasets came from a .msr its
-            # container is reused so Imspector still opens the result; the
-            # processing state travels inside each channel's zarr store either
-            # way, making the file a complete MINFLUX Viewer document.
-            write_datasets_msr = _formats.writer_for("msr")
-            members = list(related_datasets or [ds])
-            # ``log`` matters here: which container was used decides whether
-            # the file opens in Imspector, and a silent fallback would look
-            # like a successful Imspector-compatible save.
-            write_datasets_msr(data_path, members, roi_records=roi_records,
-                               log=log)
         elif content == "snapshot":
             columns, dropped = build_snapshot_table(
                 ds, include_attrs=inc_attrs, include_derived=inc_derived,
@@ -1375,6 +1363,8 @@ def save_processed(
     ``preserve_recipe`` reuses an existing compatible universal recipe unchanged
     when adding another representation, instead of replacing that recipe.
     """
+    if data_path is not None and fmt == "msr":
+        raise ValueError(_formats.spec_for("msr").blurb)
     options = dict(fmt=fmt, content=content, include=include, filter_mode=filter_mode,
                    related_datasets=related_datasets, roi_records=roi_records,
                    image_specs=image_specs, project_name=project_name,

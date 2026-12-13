@@ -363,7 +363,9 @@ every image.
 
 ## Application-specific formats
 
-Deferred. The supported set is this
-application's own Zarr v2 store plus the MINFLUX default formats
-(`.msr`, `.npy`, `.mat`, `.json`), with the generic table (`.csv`) kept as the
-spreadsheet interchange path.
+Deferred. The supported save set is this
+application's own Zarr v2 store plus the MINFLUX table formats
+(`.npy`, `.mat`, `.json`), with the generic table (`.csv`) kept as the
+spreadsheet interchange path. `.msr` is read, not saved: an `.msr` file is kept
+for original raw acquisitions, and the only writer is the experimental,
+script-only `mfv.io.save_msr_experimental`.

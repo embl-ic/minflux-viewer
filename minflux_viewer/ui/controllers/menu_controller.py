@@ -51,25 +51,15 @@ def _connect_actions(self: MainWindow) -> None:
     self.menuSaveAs = QMenu("Save As", self)
     self.actionSaveAsMinflux = QAction("MINFLUX data formats (.mat; .npy; .json)", self)
     self.actionSaveAsMinflux.triggered.connect(self._save_as_minflux_formats)
-    self.actionSaveAsMsr = QAction("Imspector file (.msr)", self)
-    self.actionSaveAsMsr.setToolTip(
-        "Save as an Abberior .msr.\n\n"
-            "When this data came from a .msr, that file's container is reused, "
-            "so the result opens in Imspector and carries this application's "
-            "processing inside it.\n\n"
-            "Data with no .msr origin is still written, but only this "
-            "application can open it — the Log says which was produced."
-    )
-    self.actionSaveAsMsr.triggered.connect(
-        lambda _checked=False: self._save_as_format("msr", "MINFLUX .msr file")
-    )
+    # No .msr entry: the viewer does not save .msr (the experimental writer is
+    # script-only, mfv.io.save_msr_experimental).
     self.actionSaveAsMetadata = QAction("Viewer metadata only (.json)...", self)
     self.actionSaveAsMetadata.setToolTip(
         "Write only the processing metadata: Z scaling factor, transform, "
             "filters, ROIs and acquisition time.\n\n"
             "Useful to inspect what the current processing amounts to before "
             "committing it to a data format, or to get hold of it when the "
-            "format in use keeps it inside the file (.zarr and .msr do)."
+            "format in use keeps it inside the file (.zarr does)."
     )
     self.actionSaveAsMetadata.triggered.connect(
         lambda _checked=False: self.save_metadata_only(
@@ -479,7 +469,6 @@ def _configure_menus(self: MainWindow) -> None:
     u.menuOpenRecent.setTitle("Open Recent")
     self.menuSaveAs.setTitle("Save As")
     self.actionSaveAsMinflux.setText("MINFLUX data formats (.mat; .npy; .json)")
-    self.actionSaveAsMsr.setText("Imspector file (.msr)")
     self.actionSaveAsSpreadsheet.setText("Custom table (.csv)...")
     self.actionSaveAsMetadata.setText("Viewer metadata only (.json)...")
     self.actionSaveAsZarr.setText("Viewer format (.zarr)")
@@ -520,7 +509,6 @@ def _configure_menus(self: MainWindow) -> None:
     self.menuSaveAs.addAction(self.actionSaveAsZarr)
     self.menuSaveAs.addAction(self.actionSaveAsMinflux)
     self.menuSaveAs.addAction(self.actionSaveAsSpreadsheet)
-    self.menuSaveAs.addAction(self.actionSaveAsMsr)
     self.menuSaveAs.addSeparator()
     # Not a data format, so it sits below the separator: it saves the
     # processing *about* a dataset, not the dataset.

@@ -69,10 +69,15 @@ def test_an_overlay_group_save_cannot_rebind_another_acquisitions_recipe(tmp_pat
 
 
 def test_a_snapshot_beside_a_saved_msr_cannot_replace_its_recipe(tmp_path):
+    from minflux_viewer.core.save import write_metadata_sidecar
+    from minflux_viewer.msr.writer import write_datasets_msr
+
     ds = _dataset("first")
     ds.cali.z_scaling_factor = 0.7
-    save_processed(ds, data_path=tmp_path / "run.msr", fmt="msr")
+    # Emulate an older viewer-written MSR; new application saves refuse MSR.
+    write_datasets_msr(tmp_path / "run.msr", [ds])
     side = metadata_sidecar_path(tmp_path / "run.msr")
+    write_metadata_sidecar(ds, side, data_filename="run.msr")
     before = side.read_bytes()
     with pytest.raises(ValueError, match="different"):
         save_processed(ds, data_path=tmp_path / "run.npy", fmt="npy", content="snapshot")

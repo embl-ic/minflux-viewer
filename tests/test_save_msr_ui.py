@@ -1,5 +1,4 @@
-"""UI glue for the .msr-as-a-format work: the Save dialog offers .msr and forces
-raw content for it; the Dataset Manager right-click delegates to save_dataset."""
+"""MSR is read-only even with old save preferences; Dataset Manager delegates."""
 
 from types import SimpleNamespace
 
@@ -18,28 +17,22 @@ def _app(qapp):
     yield qapp
 
 
-def test_msr_offered_in_save_dialog(_app):
-    assert "msr" in _ALL_FORMATS
-    prefs = {"data": {"export_formats": ["mat", "msr"]}, "file": {}}
+@pytest.mark.parametrize("formats", [["mat", "msr"], ["msr"]])
+def test_old_msr_preferences_cannot_offer_msr_in_save_dialog(_app, formats):
+    assert "msr" not in _ALL_FORMATS
+    prefs = {"data": {"export_formats": formats}, "file": {}}
     dlg = SaveProcessedDataDialog("ds1", prefs=prefs)
-    assert dlg._format.findData("msr") >= 0
+    assert dlg._format.findData("msr") == -1
+    assert dlg._format.findData("mat") >= 0
 
 
-def test_msr_forces_raw_content(_app):
-    prefs = {"data": {"export_formats": ["mat", "msr"],
-                      "export_content": ["raw", "snapshot"]}, "file": {}}
-    dlg = SaveProcessedDataDialog("ds1", prefs=prefs)
-    # pick snapshot, then switch the format to .msr → content must come out raw
-    si = dlg._content_combo.findData("snapshot")
-    if si >= 0:
-        dlg._content_combo.setCurrentIndex(si)
-    dlg._format.setCurrentIndex(dlg._format.findData("msr"))
-    opts = dlg.options()
-    assert opts["fmt"] == "msr" and opts["content"] == "raw"
-    assert not dlg._content_combo.isEnabled()          # locked to raw while .msr
-    # switching back to a normal format re-enables the content choice
-    dlg._format.setCurrentIndex(dlg._format.findData("mat"))
-    assert dlg._content_combo.isEnabled()
+def test_direct_msr_save_command_stops_before_selecting_data_or_path():
+    from minflux_viewer.ui.controllers.save_export_controller import _save_as_format
+
+    messages = []
+    owner = SimpleNamespace(_state=SimpleNamespace(log=messages.append))
+    _save_as_format(owner, "msr", "MSR")
+    assert len(messages) == 1 and "MSR export is disabled" in messages[0]
 
 
 def test_zarr_save_dialog_describes_self_contained_store(_app):
@@ -58,7 +51,10 @@ def test_zarr_save_dialog_describes_self_contained_store(_app):
     assert dlg._inc_derived.isChecked() and not dlg._inc_derived.isEnabled()
     assert "inside the Zarr dataset" in dlg._inc_recipe.text()
     assert "inside the Zarr dataset" in dlg._inc_derived.text()
-    assert "Self-contained MINFLUX Viewer Zarr v2" in dlg._msr_note.text()
+    assert "Self-contained MINFLUX Viewer Zarr v2" in dlg._format_note.text()
+    assert not dlg._format_note.isHidden()
+    dlg._format.setCurrentIndex(dlg._format.findData("mat"))
+    assert dlg._format_note.isHidden()
 
 
 def test_dataset_manager_save_as_delegates(_app):

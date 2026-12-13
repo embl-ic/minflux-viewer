@@ -5,12 +5,13 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import threading
 import traceback
 from pathlib import Path
 from typing import cast
 
 import numpy as np
-from PyQt6.QtCore import QEvent, QRect, QSize, QStringListModel, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QRect, QSize, QStringListModel, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import (
     QAction,
     QFont,
@@ -66,7 +67,7 @@ if ds is not None:
 """
 
 
-_API_HELP = """MINFLUX Viewer scripting API 1.5
+_API_HELP = """MINFLUX Viewer scripting API 1.6
 
 Scripts run inside the current viewer session. The runtime module `mfv` is
 bound to the live application state, and is the same object a plugin receives
@@ -174,6 +175,10 @@ Compatibility
   MSR conversion uses existing-path conflicts (error/skip/overwrite), no receipts
   or content-verified resume. Use convert(progress=task.progress,
   check_cancelled=task.check_cancelled) inside mfv.run.background.
+  mfv.io.save_msr_experimental(datasets, absolute_msr_path) is EXPERIMENTAL and risky:
+  the result is not an original acquisition and may not open in Imspector.
+  Every call shows the warning, whatever the warning filters, and logs it;
+  it never replaces an existing file. The viewer's own menus do not save .msr.
   I/O is synchronous and detached: use run.background for GUI responsiveness.
   Batch is sequential, fail-fast, never overwrites, and supports hash-verified
   resume=True. Supply check_cancelled=task.check_cancelled, progress=task.progress.
@@ -305,7 +310,8 @@ _COMPLETION_MAP = {
         "method_text()",
         "last_run()",
     ],
-    "mfv.io": ["load()", "save()", "batch()", "msr"],
+    "mfv.io": ["load()", "save()", "batch()", "msr", "save_msr_experimental()",
+               "ExperimentalMsrExportWarning"],
     "mfv.io.msr": ["job()", "read()", "from_config()"],
     "mfv.viewer": [
         "render()",
@@ -387,13 +393,29 @@ def _project_scripts_directory() -> Path:
 
 
 class _ScriptOutputStream(io.TextIOBase):
-    def __init__(self, callback, *, is_err: bool = False) -> None:
+    """A running script's ``sys.stdout`` / ``sys.stderr``.
+
+    ``contextlib.redirect_*`` installs it process-wide, so a worker thread (a
+    background task, a warning shown from one, a plain ``threading.Thread``)
+    writes to it as well -- and Qt widgets may only be touched from the GUI
+    thread. Text from the thread that created the stream (the GUI thread) is
+    shown at once through *callback*; text from any other thread goes to
+    *post*, which queues it to the GUI thread. Such text appears when the GUI
+    thread next processes events -- at the latest after the script returns.
+    """
+
+    def __init__(self, callback, post, *, is_err: bool = False) -> None:
         self._callback = callback
+        self._post = post
         self._is_err = is_err
+        self._owner = threading.get_ident()
 
     def write(self, text: str) -> int:
         if text:
-            self._callback(text, is_err=self._is_err)
+            if threading.get_ident() == self._owner:
+                self._callback(text, is_err=self._is_err)
+            else:
+                self._post(text, self._is_err)
         return len(text)
 
     def flush(self) -> None:
@@ -574,8 +596,15 @@ class ScriptEditorWindow(QWidget):
 
     TAG = "script_editor_window"
 
+    #: (tab, text, is_err) a non-GUI thread wrote to a script's output stream;
+    #: delivered queued, so the text is shown on the GUI thread.
+    _thread_output = pyqtSignal(object, str, bool)
+
     def __init__(self, state, parent=None) -> None:
         super().__init__(None)
+        # Automatic connection: only non-GUI threads emit, and the slot lives on
+        # this (GUI-thread) window, so Qt always queues it to the GUI thread.
+        self._thread_output.connect(self._show_script_output)
         self._state = state
         self._parent_window = parent
         self._force_close = False
@@ -918,6 +947,20 @@ class ScriptEditorWindow(QWidget):
         tab.output.verticalScrollBar().setValue(tab.output.verticalScrollBar().maximum())
         ConsoleWindow.write_app_message(text, is_err=is_err, show_on_error=is_err)
 
+    @pyqtSlot(object, str, bool)
+    def _show_script_output(self, tab: _ScriptTab, text: str, is_err: bool) -> None:
+        """Show a script's output on the GUI thread, from any writer.
+
+        Into its tab's pane while the tab is open. A script can keep its
+        stream after the tab has closed (``held = sys.stderr``,
+        ``logging.basicConfig()``); that text goes to the Console instead.
+        Other threads reach this through :attr:`_thread_output`.
+        """
+        if any(self._tab_at(index) is tab for index in range(self.tabs.count())):
+            self._output_to(tab, text, is_err=is_err)
+        else:
+            ConsoleWindow.write_app_message(text, is_err=is_err, show_on_error=is_err)
+
     def _clear_output(self) -> None:
         self.output.clear()
 
@@ -943,9 +986,14 @@ class ScriptEditorWindow(QWidget):
         label = f"{'selection in' if selection else 'script'} {filename}"
         self._output_to(tab, f"\n>>> Running script: {filename}\n")
         def append(text: str, *, is_err: bool = False) -> None:
-            self._output_to(tab, text, is_err=is_err)
-        stdout = _ScriptOutputStream(append, is_err=False)
-        stderr = _ScriptOutputStream(append, is_err=True)
+            self._show_script_output(tab, text, is_err)
+        def post(text: str, is_err: bool) -> None:
+            try:
+                self._thread_output.emit(tab, text, is_err)
+            except RuntimeError:                # this window is gone (shutdown)
+                ConsoleWindow.write_app_message(text, is_err=is_err)
+        stdout = _ScriptOutputStream(append, post, is_err=False)
+        stderr = _ScriptOutputStream(append, post, is_err=True)
         outcome = "completed"
         recorder = self._state.recorder
         replay = script_marker(tab.editor.toPlainText()) == MACRO_MARKER

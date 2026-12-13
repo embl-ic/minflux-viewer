@@ -4,7 +4,7 @@
 script in the Script Editor and a plugin from your own folder use the same
 object: the script imports it as `mfv`, the plugin receives it as `ctx`.
 
-**API version 1.5.** Adding a namespace, a function or a defaulted keyword is a
+**API version 1.6.** Adding a namespace, a function or a defaulted keyword is a
 minor bump; removing or renaming anything is a major one. A plugin declares
 what it was written against and the loader refuses to run it against an API
 that has moved.
@@ -102,7 +102,7 @@ working directory or import path. For a saved script's adjacent data, use
 | `mfv.journal` | record a step so it reaches *Generate Method Text* |
 | `mfv.record` | record viewer work as a reusable Python script |
 | `mfv.plugins` | list plugins, write up or re-run their last run (since 1.3) |
-| `mfv.io` | detached single-dataset file I/O and sequential CPU batches (since 1.4) |
+| `mfv.io` | detached single-dataset file I/O and sequential CPU batches (since 1.4); MSR acquisitions and conversion (1.5); experimental script-only MSR writing (1.6) |
 
 Statistics are deliberately **not** wrapped. SciPy is bundled; use
 `scipy.stats` directly.
@@ -718,11 +718,15 @@ Load without the sidecar and explicitly prepare/apply processing when needed.
 Disabled filter specifications remain inactive. I/O reports invalid requests
 with `ValueError`/`TypeError` and filesystem failures with their native exceptions
 (including `FileExistsError`); batch callback exceptions propagate unchanged.
-Outputs: NPY, MAT, JSON, CSV, Zarr or Zarr package. Ordinary outputs include a
+Outputs: NPY, MAT, JSON, CSV, Zarr or Zarr package. `.msr` is not one of them;
+see [`mfv.io.save_msr_experimental`](#mfviosave_msr_experimental--experimental-msr-writing-since-16)
+for the experimental, script-only writer. Ordinary outputs include a
 processing recipe; Zarr embeds processing. No overlay siblings or external images
 are implicitly gathered. Zarr requires `content="raw"`. Snapshot `filter_mode`
 is `"flag"` (keep rows) or `"apply"` (drop filtered rows). Saving never overwrites
-an existing data file, directory or sibling recipe. Caller owns detached data
+an existing data file, directory or sibling recipe. For NPY, MAT, JSON and CSV,
+a data file or recipe that another program creates while the save runs is
+refused too; the Zarr formats check only before writing. Caller owns detached data
 during the call; synchronous I/O is not an automatic snapshot of live GUI state.
 
 ```python
@@ -777,6 +781,69 @@ fingerprinted. In-process destination locks serialize writers; other processes
 must not modify the same inputs/outputs concurrently. Publication is not a
 power-loss durability or cross-process transaction guarantee. The Process Folder
 script demonstrates background discovery, CPU processing and GUI-only reporting.
+
+## `mfv.io.save_msr_experimental` — experimental MSR writing (since 1.6)
+
+> **Experimental and risky.** The viewer's menus do not save `.msr`: an `.msr`
+> file is kept for original raw acquisitions. This function writes one with
+> MINFLUX Viewer's reverse-engineered writer. The result is **not** an original
+> acquisition. It holds the datasets' current canonical arrays, including any
+> correction applied to them in the session, so its coordinates can differ from
+> the instrument's. When the datasets came from a `.msr` that still exists, the
+> copy keeps that acquisition's identity (dataset IDs, measurement and image
+> stacks) and replaces only the MINFLUX data, so other tools cannot tell it from
+> the original. Imspector and other software may fail to open it, or may present
+> it as raw data. Keep the original acquisition unchanged and use MINFLUX Viewer
+> Zarr (`.zarr`) for processed work.
+
+It is available only to code: the Script Editor, a plugin, or headless Python
+such as a Jupyter notebook.
+
+```python
+# In the viewer (Script Editor or plugin)
+path = mfv.io.save_msr_experimental(mfv.data.active(), r"D:\Exports\copy.msr")
+
+# Standalone, without a running viewer
+from minflux_viewer.api.io import msr, save_msr_experimental
+
+with msr.read(r"D:\Data\one.msr") as acquisition:
+    dataset = acquisition.dataset(0)
+save_msr_experimental(dataset, r"D:\Exports\one_copy.msr", log=print)
+```
+
+`datasets` is one dataset or a sequence of them, such as the channels of one
+overlay; each becomes a MINFLUX stack of the same file, with its processing
+state (Z scaling factor, transform, filters) stored inside it. Datasets that
+share an acquisition ID (a duplicate, a crop or the time channels of one
+acquisition) cannot go into one file and raise `ValueError`. ROIs drawn in this
+session are not added; ROI records the dataset was loaded with travel in its
+metadata and come back when the file is opened, even if they were deleted since.
+When every dataset came from one `.msr` that still exists, that file's container
+is copied and only the MINFLUX payloads are replaced. Otherwise a minimal
+container is written that only this application reads. `log(message)`, when
+given, receives the warning and the writer's note saying which container was
+produced; without `log`, standalone code is not told, so pass `log=print`.
+
+The path must end in `.msr` and must not exist; use an absolute path (a relative
+one resolves against the process's working directory). An existing file, such
+as the original acquisition, is never replaced (`FileExistsError`). The file is
+staged beside the target and published only when complete, in one file-system
+step that also refuses a file another program created there in the meantime.
+The function returns the path written; invalid arguments raise `TypeError` or
+`ValueError`.
+
+**Every call shows the warning**, before anything is written, whatever the
+warning filters say: a blanket `warnings.filterwarnings("ignore")` does not hide
+it. It is `ExperimentalMsrExportWarning` (also importable from
+`minflux_viewer.api.io` and available as `mfv.io.ExperimentalMsrExportWarning`),
+displayed through Python's warning display, so it appears in the Script Editor's
+output, in a notebook cell or on stderr, and `warnings.catch_warnings(record=True)`
+or `pytest.warns` still capture it. The same text goes to `log` when one is
+given. Inside the viewer, `mfv.io.save_msr_experimental` also writes it to the
+Log at WARN level, including from a worker thread (`mfv.run.background`), where
+the entry reaches the Log once the GUI thread is free; the Log can then show it
+twice if `log` writes there too. In a worker, pass `log=task.log` and detached
+datasets, never a live viewer dataset.
 
 ## `mfv.io.msr` — acquisitions and conversion (since 1.5)
 
@@ -949,5 +1016,9 @@ read did not.
 - A script runs on the GUI thread. Use `mfv.run.background` for the slow part
   rather than expecting the whole script to run off-thread — only you know
   which part of it is free of Qt.
+- While a script runs, its Script Editor output receives `print` and warnings
+  from every thread. Text from other threads (a background task, a plain
+  `threading.Thread`) is passed to the GUI thread, so it appears when the GUI
+  thread next processes events — at the latest once the script has returned.
 - `mfv.ScriptError` (an alias of `mfv.ApiError`) is what the API raises for
   misuse, with a message written for whoever wrote the script.

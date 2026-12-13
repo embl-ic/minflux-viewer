@@ -29,6 +29,14 @@ as a Python/Qt reimplementation of a previous in-house built MATLAB toolset.
 MINFLUX data exists in several structural versions (`m2410`, `m2205`, and older
 *legacy* layouts) and container formats that have changed across Imspector/MINFLUX releases. The common ones are supported. A file that does not open correctly can be reported on the [issue tracker](https://github.com/embl-ic/minflux-viewer/issues) with a minimum sample, so the parser can be extended to cover it.
 
+Saving or exporting to `.msr` is disabled in the viewer to preserve its role as
+the original raw acquisition record. Save processing, including the Z scaling
+factor, in MINFLUX Viewer Zarr (`.zarr`), or export data to another supported
+format. Existing `.msr` files, including files saved by earlier Viewer versions,
+remain readable. Scripts can still write one with the experimental, warned
+[`mfv.io.save_msr_experimental`](docs/scripting-api.md#mfviosave_msr_experimental--experimental-msr-writing-since-16);
+the result is not an original acquisition.
+
 ## Visualization
 
 - Render: 2-D localization-density reconstruction with colormaps, a depth slider

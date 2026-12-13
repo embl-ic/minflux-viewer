@@ -178,6 +178,9 @@ def _zarr_overwrite_mode(self: MainWindow, path: str | Path) -> str | None:
 
 
 def _save_as_format(self: MainWindow, fmt: str, title: str, *, path: str | None = None) -> None:
+    if not _formats.spec_for(fmt).writable:
+        self._state.log(f"[warning] {_formats.spec_for(fmt).blurb}")
+        return
     ds = self._active_dataset_for_save()
     if ds is None:
         return
@@ -214,13 +217,6 @@ def _save_as_format(self: MainWindow, fmt: str, title: str, *, path: str | None 
     zarr_overwrite = self._zarr_overwrite_mode(path) if fmt == "zarr" else "replace"
     if zarr_overwrite is None:
         return
-    # An overlay saved to .msr writes every channel into the one file, and
-    # the writer reuses the source measurement's container when it can --
-    # which is what makes the result open in Imspector.
-    if fmt == "msr":
-        zarr_context = dict(zarr_context)
-        zarr_context.setdefault("related_datasets",
-                                self._overlay_members_for(ds))
     kwargs = dict(
         data_path=path, fmt=fmt, content="raw",
         include={"attrs": True, "derived": False, "recipe": True},
@@ -617,8 +613,6 @@ def save_dataset(self: MainWindow, ds) -> None:
     zarr_context = (self._zarr_save_context(ds)
                     if opts.get("fmt") in {"zarr", "zarr_zip"}
                     else {"roi_records": self.save_roi_records(ds)})
-    if opts.get("fmt") == "msr":
-        zarr_context.setdefault("related_datasets", self._overlay_members_for(ds))
     zarr_overwrite = (
         self._zarr_overwrite_mode(opts["data_path"])
         if opts.get("fmt") == "zarr"

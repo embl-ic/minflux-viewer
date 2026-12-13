@@ -271,13 +271,11 @@ class SaveProcessedDataDialog(QDialog):
         pbox.addLayout(browse_row)
         self._folder_edit.setVisible(self._is_group)
         self._loc_lbl.setVisible(not self._is_group)
-        self._msr_note = QLabel(
-            "<span style='color:gray'>.msr uses a custom writer — reopens in this "
-            "viewer via the MSR reader; may not open in Abberior Imspector. Saves "
-            "raw canonical data.</span>")
-        self._msr_note.setWordWrap(True)
-        self._msr_note.setVisible(False)
-        pbox.addWidget(self._msr_note)
+        # Format note, filled by _sync_location (today only Zarr has one).
+        self._format_note = QLabel()
+        self._format_note.setWordWrap(True)
+        self._format_note.setVisible(False)
+        pbox.addWidget(self._format_note)
         root.addWidget(self._path_box)
 
         # ── More options… ────────────────────────────────────────────
@@ -404,9 +402,9 @@ class SaveProcessedDataDialog(QDialog):
         ext = _EXT[fmt]
         if self._chosen_path is not None:
             self._loc_lbl.setText(f"Location: {self._chosen_path.with_suffix(ext).parent}")
-        # .msr and the self-contained Zarr schema retain canonical raw data;
+        # The self-contained Zarr schema retains canonical raw data;
         # processing is separate state inside Zarr rather than baked coordinates.
-        note = getattr(self, "_msr_note", None)
+        note = getattr(self, "_format_note", None)
         if note is not None:
             is_raw_only = fmt in _RAW_ONLY_FORMATS
             note.setVisible(is_raw_only)
@@ -417,12 +415,6 @@ class SaveProcessedDataDialog(QDialog):
                     "transforms and LUTs; viewer ROIs and linked MSR images are "
                     "included. An existing store can update processing only after "
                     "raw-data verification. No sibling metadata JSON is written.</span>"
-                )
-            elif fmt == "msr":
-                note.setText(
-                    "<span style='color:gray'>.msr uses a custom writer — "
-                    "reopens in this viewer via the MSR reader; may not open in "
-                    "Abberior Imspector. Saves raw canonical data.</span>"
                 )
             if is_raw_only:
                 i = self._content_combo.findData("raw")

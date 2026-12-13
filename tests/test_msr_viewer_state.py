@@ -1,4 +1,4 @@
-"""Our ``.msr`` as a complete MINFLUX Viewer document.
+"""Reading legacy viewer-written MSR documents using experimental fixtures.
 
 Verified in Imspector 16.3 (m2410): a file written this way opens with its
 images and all MINFLUX datasets, and the embedded ``viewer`` group does not
@@ -140,9 +140,9 @@ def test_round_trip_keeps_the_imspector_container_and_the_state(tmp_path):
     from msr_reader.obffile import OBFFile, _read_file_header
 
     from minflux_viewer.core.loader import load_from_mfx_array
-    from minflux_viewer.core.save import save_processed
     from minflux_viewer.msr.msr_parser import parse_general
     from minflux_viewer.msr.viewer_state import apply_viewer_state, read_viewer_state
+    from minflux_viewer.msr.writer import write_datasets_msr
 
     parsed = parse_general(str(SAMPLE), str(tmp_path), log=lambda *_a: None)
     datasets = []
@@ -160,12 +160,10 @@ def test_round_trip_keeps_the_imspector_container_and_the_state(tmp_path):
         datasets.append(ds)
 
     out = tmp_path / "rt.msr"
-    save_processed(datasets[0], data_path=out, fmt="msr", content="raw",
-                   include={"attrs": True, "derived": False, "recipe": False},
-                   related_datasets=datasets,
-                   roi_records=[{"id": "r1", "name": "rect", "type": "rectangle",
-                                 "geometry": {"bounds": [0, 0, 10, 10], "angle": 0.0},
-                                 "dataset_id": "d000000"}])
+    write_datasets_msr(out, datasets,
+                       roi_records=[{"id": "r1", "name": "rect", "type": "rectangle",
+                                     "geometry": {"bounds": [0, 0, 10, 10], "angle": 0.0},
+                                     "dataset_id": "d000000"}])
 
     # The container Imspector accepts: its measurement object and every stack.
     with open(out, "rb") as fd:
@@ -249,9 +247,9 @@ def test_a_vendor_msr_still_goes_to_the_reader():
 @pytest.mark.skipif(not SAMPLE.is_file(), reason="reference .msr not present")
 def test_direct_open_restores_the_session(tmp_path):
     from minflux_viewer.core.loader import load_from_mfx_array
-    from minflux_viewer.core.save import save_processed
     from minflux_viewer.msr.msr_parser import parse_general
     from minflux_viewer.msr.quick_open import is_viewer_msr, load_viewer_msr
+    from minflux_viewer.msr.writer import write_datasets_msr
 
     parsed = parse_general(str(SAMPLE), str(tmp_path), log=lambda *_a: None)
     datasets = []
@@ -266,9 +264,7 @@ def test_direct_open_restores_the_session(tmp_path):
         datasets.append(ds)
 
     out = tmp_path / "session.msr"
-    save_processed(datasets[0], data_path=out, fmt="msr", content="raw",
-                   include={"attrs": True, "derived": False, "recipe": False},
-                   related_datasets=datasets)
+    write_datasets_msr(out, datasets)
     assert is_viewer_msr(out)
 
     back = load_viewer_msr(out, prefs={"data": {}})
@@ -300,8 +296,8 @@ def test_dropping_our_msr_adds_the_datasets_and_records_it_as_recent(_app, tmp_p
     """
     from minflux_viewer.core.app_state import AppState
     from minflux_viewer.core.loader import load_from_mfx_array
-    from minflux_viewer.core.save import save_processed
     from minflux_viewer.msr.msr_parser import parse_general
+    from minflux_viewer.msr.writer import write_datasets_msr
     from minflux_viewer.ui.main_window import MainWindow
 
     parsed = parse_general(str(SAMPLE), str(tmp_path), log=lambda *_a: None)
@@ -314,9 +310,7 @@ def test_dropping_our_msr_adds_the_datasets_and_records_it_as_recent(_app, tmp_p
         ds.state.update({"overlay_id": "g", "overlay_index": i})
         datasets.append(ds)
     out = tmp_path / "dropped.msr"
-    save_processed(datasets[0], data_path=out, fmt="msr", content="raw",
-                   include={"attrs": True, "derived": False, "recipe": False},
-                   related_datasets=datasets)
+    write_datasets_msr(out, datasets)
 
     state = AppState()
     state.prefs.setdefault("data", {}).update({"show_data_info": False,

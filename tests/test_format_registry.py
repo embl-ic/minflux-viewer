@@ -62,7 +62,7 @@ def test_a_script_opens_when_named_but_a_folder_drop_skips_it():
         set(F.supported_extensions()) - {".py"} - images)
 
 
-def test_obf_is_read_like_msr_but_written_as_msr():
+def test_obf_is_read_like_msr():
     assert F.resolve_open("acq.obf").key == "msr"
     assert F.extension_for("msr") == ".msr"
 
@@ -80,11 +80,14 @@ def test_action_extensions_are_only_the_unshared_ones():
     assert ".json" not in F.action_extensions(OpenAction.FILTER_DIALOG)
 
 
-def test_msr_export_is_available_but_not_ticked():
-    """The writer is reverse-engineered, so it is opt-in."""
+def test_msr_is_read_only_to_preserve_original_acquisitions():
     msr = next(spec for spec in F.FORMATS if spec.key == "msr")
-    assert msr.writable and not msr.default_offered
+    assert msr.readable and not msr.writable and not msr.offered
+    assert msr.writer is None
+    assert "msr" not in {spec.key for spec in F.save_formats()}
     assert "msr" not in F.default_save_formats()
+    with pytest.raises(ValueError, match="no registered backend writer"):
+        F.writer_for("msr")
 
 
 def test_npz_reads_but_no_longer_writes():
@@ -275,7 +278,7 @@ def test_offered_order_is_the_save_menu_order():
     """Declaration order IS menu order, so the Save As menu, the Save/Export
     dropdown and the Preferences checkboxes cannot list formats differently."""
     assert [s.key for s in F.offered_save_formats()] == [
-        "zarr", "npy", "mat", "json", "csv", "msr"]
+        "zarr", "npy", "mat", "json", "csv"]
 
 
 def test_only_the_directory_store_takes_a_processing_only_update():

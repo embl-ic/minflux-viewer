@@ -156,7 +156,6 @@ class MainWindow(QMainWindow):
     menuOpenSample: QMenu
     menuSaveAs: QMenu
     actionSaveAsMinflux: QAction
-    actionSaveAsMsr: QAction
     actionSaveAsMetadata: QAction
     actionSaveAsSpreadsheet: QAction
     actionSaveAsZarr: QAction

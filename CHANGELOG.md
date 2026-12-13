@@ -15,6 +15,26 @@
   separate copy or cancel. Confocal mapping failures skip the affected channel
   and report an import warning; explicit cancellation stops the whole open.
 
+- Saving/exporting to `.msr` is disabled in the viewer to preserve MSR as the
+  original raw acquisition record. Save processing in Viewer Zarr or export to
+  another format. Existing MSR files remain readable; old export preferences
+  cannot re-enable MSR writing. The withdrawn *Save As › Imspector file (.msr)*
+  action is removed.
+- Scripting API 1.6 adds `mfv.io.save_msr_experimental()`, the only remaining
+  `.msr` writer: script-only (Script Editor, plugins, headless Python) and
+  experimental. Every call shows a warning, whatever the warning filters, and
+  writes it to the viewer Log. It never replaces an existing file and refuses
+  datasets that share an acquisition ID; the result is not an original
+  acquisition.
+- Saving a file that must not overwrite (`mfv.io.save` to NPY, MAT, JSON or
+  CSV with its recipe, and the experimental `.msr` writer) now also refuses a
+  file that another program creates while the save runs, instead of replacing
+  it, and refuses a link at the destination name rather than writing through it.
+- Script Editor: `print` output and warnings from background tasks while a
+  script runs are shown by the GUI thread (when it next processes events, at
+  the latest after the script returns) instead of being written into the window
+  from the worker thread.
+
 - MSR exports preserve acquisition dates and recorded used-bead selections in
   Viewer Zarr. Flat localization tables have portable processing sidecars with
   acquisition records and selected reference beads. Numeric JSON writes standard

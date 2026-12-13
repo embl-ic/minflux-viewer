@@ -35,7 +35,7 @@ def test_compatibility_imports_preserve_module_identity(old, new):
     assert importlib.import_module(f"minflux_viewer.{old}") is importlib.import_module(f"minflux_viewer.{new}")
 
 
-def test_msr_writer_is_resolved_through_its_registered_capability(monkeypatch):
+def test_disabled_msr_writer_does_not_initialize_backend(monkeypatch):
     sentinel = object()
     requested = []
 
@@ -44,7 +44,8 @@ def test_msr_writer_is_resolved_through_its_registered_capability(monkeypatch):
         return sentinel
 
     monkeypatch.setattr(formats, "_load_predicate", resolve)
-    assert formats.writer_for("msr") is sentinel
-    assert requested == ["minflux_viewer.msr.writer:write_datasets_msr"]
+    with pytest.raises(ValueError, match="no registered"):
+        formats.writer_for("msr")
+    assert requested == []
     with pytest.raises(ValueError, match="no registered"):
         formats.writer_for("npy")

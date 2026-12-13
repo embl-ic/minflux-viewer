@@ -13,13 +13,56 @@ import threading
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from functools import wraps
 from pathlib import Path
 from typing import Any
 
 _LOCK_GUARD = threading.Lock()
 _LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
+
+#: Windows' rename (MoveFileExW without MOVEFILE_REPLACE_EXISTING) refuses an
+#: existing destination in the same file-system operation; POSIX rename replaces.
+_RENAME_REFUSES_EXISTING = os.name == "nt"
+
+
+def publish_new(stage: Path, target: Path) -> None:
+    """Move the prepared file *stage* to *target*, never replacing anything.
+
+    The existence check and the move are one file-system operation, so a file
+    or directory another process creates at *target* at any moment before it
+    is never replaced: ``FileExistsError`` is raised and *stage* stays where it
+    was. Windows renames without replacement; POSIX hard-links (``link`` fails
+    on an existing name) and then removes *stage*. If ``link`` fails for any
+    other reason (no hard links on some network and FAT file systems), the
+    name is reserved with ``O_CREAT | O_EXCL`` and only that reservation is
+    replaced; a real problem then surfaces from the reservation itself. As
+    everywhere here, a program that itself overwrites existing files is not
+    excluded: whatever it writes into the reservation before the replace is lost.
+
+    Once *target* is published this returns normally, even if *stage* could
+    not be removed; the caller's clean-up removes it then.
+    """
+    if _RENAME_REFUSES_EXISTING:
+        os.rename(stage, target)
+        return
+    try:
+        os.link(stage, target)
+    except FileExistsError:
+        raise
+    except OSError:
+        # No hard links here -- or another problem, which the reservation reports.
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        replaced = False
+        try:
+            os.replace(stage, target)
+            replaced = True
+        finally:
+            if not replaced:
+                Path(target).unlink(missing_ok=True)
+        return
+    with suppress(OSError):                     # published; the caller's clean-up retries
+        os.unlink(stage)
 
 
 @contextmanager
@@ -45,8 +88,12 @@ def file_transaction(paths: Iterable[Path], *, protected: Iterable[Path] = (),
     """Yield same-basename staged paths, then publish with recoverable rollback.
 
     Locks cover preparation through cleanup; external writers are not excluded.
-    ``overwrite=False`` refuses existing destinations before preparation and
-    rechecks before publication. It does not reserve paths against other processes.
+    ``overwrite=False`` refuses existing destinations (and links or junctions at
+    their names) before preparation, rechecks before publication, and publishes
+    with :func:`publish_new`, which refuses atomically a destination that another
+    process creates at the last moment (members already published are then
+    rolled back). Names are not reserved while the members are prepared. The
+    Zarr store and package writers publish by other means and are not covered.
     """
     originals = list(paths)
     resolved = {path: path.resolve() for path in originals}
@@ -60,7 +107,9 @@ def file_transaction(paths: Iterable[Path], *, protected: Iterable[Path] = (),
     with destination_locks([*resolved.values(), *protected]):
         if not overwrite:
             for original in originals:
-                if original.is_symlink():
+                # Anything at the name, including a link or junction (even a
+                # dangling one, which resolve() would follow), is refused.
+                if os.path.lexists(original):
                     raise FileExistsError(original)
             for target in resolved.values():
                 if target.exists():
@@ -86,6 +135,10 @@ def file_transaction(paths: Iterable[Path], *, protected: Iterable[Path] = (),
                     if target.exists():
                         raise FileExistsError(target)
             for original, target in resolved.items():
+                if not overwrite:
+                    publish_new(stages[original], target)
+                    published.append(target)
+                    continue
                 if target.exists():
                     backup = stages[original].parent / (uuid.uuid4().hex + ".backup")
                     os.replace(target, backup)

@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..core import formats as _formats
+
 
 def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
@@ -141,7 +143,7 @@ def _planned_paths(
     paths: list[Path] = []
     for fmt in formats:
         suffix = _EXT[fmt]
-        if fmt in {"msr", "zarr"}:
+        if fmt == "zarr":
             if has_mfx:
                 paths.append(out_dir / f"{base_name}{suffix}")
             continue
@@ -161,7 +163,6 @@ def _planned_paths(
 #: compression, NaNs, startup and disk speed still change actual timings.
 FORMAT_WORK_WEIGHT: dict[str, float] = {
     "npy": 1.0,
-    "msr": 2.5,
     "zarr": 6.0,
     "zarr_zip": 7.0,
     "hdf5": 3.0,
@@ -231,9 +232,9 @@ def export_arrays(
     """Export parsed MSR components through the canonical File > Save writers.
 
     The mfx output is always normalized to a flat m2410 structured array before
-    any serializer runs.  Non-MSR formats use ``<base>_mfx.<ext>`` and, when
-    present, ``<base>_mbm.<ext>`` companions.  ``.msr`` is the one combined
-    format and preserves MBM metadata through the viewer's MSR writer.
+    any serializer runs. Flat formats use ``<base>_mfx.<ext>`` and, when
+    present, ``<base>_mbm.<ext>`` companions. Viewer Zarr bundles both components.
+    Writing MSR is disabled to preserve original raw acquisition records.
 
     ``json_chunk_rows`` remains accepted for compatibility with the old fast
     writer; JSON now intentionally follows the File > Save implementation.
@@ -258,6 +259,8 @@ def export_arrays(
     normalized_formats: list[str] = []
     for value in formats:
         fmt = str(value).lower().lstrip(".")
+        if fmt == "msr":
+            raise ValueError(_formats.spec_for("msr").blurb)
         if fmt not in DATA_FORMATS:
             raise ValueError(f"Unsupported MSR export format: {value!r}.")
         if fmt not in normalized_formats:
@@ -271,9 +274,9 @@ def export_arrays(
     has_mbm = mbm_arr is not None and mbm_arr.size > 0
     if not has_mfx and not has_mbm:
         raise ValueError("MSR export has no selected mfx or MBM data.")
-    if ({"msr", "zarr"} & set(normalized_formats)) and not has_mfx:
+    if "zarr" in normalized_formats and not has_mfx:
         raise ValueError(
-            "The .msr and MINFLUX Viewer .zarr exports require mfx localizations; "
+            "MINFLUX Viewer .zarr exports require mfx localizations; "
             "MBM-only output is ambiguous."
         )
 
@@ -346,19 +349,6 @@ def export_arrays(
             log(f"[zarr] wrote {paths[0]} (self-contained MINFLUX Viewer store)")
             _done(fmt)
             continue
-        if fmt == "msr":
-            paths = save_processed(
-                ds,
-                data_path=out_root / str(base_name),
-                fmt="msr",
-                content="raw",
-                include={"attrs": True, "derived": False, "recipe": False},
-            )
-            _written(paths)
-            log(f"[msr] wrote {paths[0]}")
-            _done(fmt)
-            continue
-
         if has_mfx:
             paths = save_processed(
                 ds,

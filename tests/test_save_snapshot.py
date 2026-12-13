@@ -63,7 +63,7 @@ def test_captured_snapshot_can_be_written_after_source_edits(tmp_path):
     np.testing.assert_allclose(loaded.loc_nm[:, 0], np.arange(4.))
 
 
-@pytest.mark.parametrize("fmt", ["mat", "msr", "zarr"])
+@pytest.mark.parametrize("fmt", ["mat", "zarr_zip", "zarr"])
 def test_save_submission_captures_primary_related_data_and_roi_options(fmt, tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -94,6 +94,6 @@ def test_save_submission_captures_primary_related_data_and_roi_options(fmt, tmp_
     captured, options = written[0]
     np.testing.assert_array_equal(captured.attr["efo"], np.arange(4.))
     assert options["roi_records"][0]["geometry"]["bounds"][0] == 1
-    if fmt in {"msr", "zarr"}:
+    if fmt in {"zarr_zip", "zarr"}:
         assert options["related_datasets"][0] is captured
         np.testing.assert_array_equal(options["related_datasets"][1].attr["efo"], np.arange(4.))

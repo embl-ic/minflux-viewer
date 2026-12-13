@@ -190,17 +190,19 @@ FORMATS: tuple[FormatSpec, ...] = (
     ),
     FormatSpec(
         # ``.obf`` is the same OBF container Imspector also writes under that
-        # name; it is read the same way. Writing always uses ``.msr``.
+        # name; both extensions are read-only acquisition inputs. The only
+        # writer is the script-only api.msr_export.save_msr_experimental, which
+        # deliberately does not register here: no save route may reach it.
         "msr", "Imspector file (.msr)", (".msr", ".obf"), OpenAction.MSR_READER,
-        writable=True, raw_only=True, default_offered=False, sniff_key="msr",
-        writer="minflux_viewer.msr.writer:write_datasets_msr",
+        writable=False, offered=False, raw_only=True, sniff_key="msr",
         notes="Opening goes through the MSR reader, unless the file carries our "
-              "own processing state, which opens directly. The writer reuses the "
-              "source measurement's container when there is one.",
-        blurb="Reuses the source measurement's container, so the result opens "
-              "in Imspector with the processing metadata stored inside it. Data "
-              "that did not come from a .msr is still written, but only this "
-              "application can open it.",
+              "own processing state (from an older version or the experimental "
+              "script-only writer), which opens directly.",
+        blurb="MSR export is disabled in the viewer to preserve .msr files as "
+              "original raw acquisition records. Save processing, including the "
+              "Z scaling factor, in MINFLUX Viewer Zarr (.zarr), or export to "
+              "another format. Scripts can call the experimental "
+              "mfv.io.save_msr_experimental().",
     ),
     FormatSpec(
         "spreadsheet", "Spreadsheet table",

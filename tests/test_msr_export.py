@@ -111,22 +111,12 @@ def test_legacy_mfx_is_flat_and_all_fields_survive_each_export(tmp_path, fmt):
         assert loaded.metadata["mbm_used"] == ["R1"]
 
 
-def test_msr_export_roundtrips_canonical_mfx_and_mbm(tmp_path):
-    written = export_arrays(
-        str(tmp_path), "channel", ["msr"], _legacy_mfx(), _mbm(),
-        mbm_meta={"points_by_gri": {1: {"name": "R1"}}, "used": ["R1"]},
-    )
-    path = tmp_path / "channel.msr"
-    assert [str(path)] == written
-
-    from minflux_viewer.msr.msr_parser import GeneralMSRParser
-
-    parsed = GeneralMSRParser().parse(str(path), log=lambda *_args: None)
-    recovered = parsed["mfx_map"]["channel.msr"]
-    assert recovered.dtype.names and "itr" in recovered.dtype.names
-    assert recovered["itr"].ndim == 1
-    assert recovered.shape[0] == 9
-    assert parsed["mbm_map"]["channel.msr"].shape[0] == 2
+@pytest.mark.parametrize("formats", [["msr"], ["npy", ".MSR"]])
+def test_msr_output_is_refused_before_any_export(tmp_path, formats):
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="MSR export is disabled"):
+        export_arrays(str(output), "channel", formats, _legacy_mfx(), _mbm())
+    assert not output.exists()
 
 
 def test_export_rejects_selection_that_cannot_be_canonicalized(tmp_path):

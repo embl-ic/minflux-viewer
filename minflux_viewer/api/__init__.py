@@ -47,7 +47,8 @@ from __future__ import annotations
 #:   minor — a namespace, function or defaulted keyword was added
 #: Declared by plugins as ``requires.mfv_api = ">=1.0,<2.0"``.
 # 1.5 adds detached MSR acquisition access and conversion jobs under io.msr.
-__api_version__ = "1.5"
+# 1.6 adds the script-only, experimental io.save_msr_experimental().
+__api_version__ = "1.6"
 
 #: Namespace module names, in documentation order. The facade builds one bound
 #: instance of each; the plugin loader and the API reference both read this.

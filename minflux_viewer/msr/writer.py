@@ -1,6 +1,14 @@
 """
 minflux_viewer.msr.writer
 =========================
+Experimental writer. The viewer's save/export routes do not reach it: MSR
+files are reserved for original raw acquisitions, and output from this module
+must not be presented as microscope-acquired raw data. Its one supported caller
+is the script-only ``minflux_viewer.api.msr_export.save_msr_experimental``
+(``mfv.io.save_msr_experimental``), which warns on every call and refuses an
+existing destination; synthetic reader fixtures and legacy compatibility tests
+call it directly.
+
 Write MINFLUX localizations (and optional MBM/bead reference data) into an
 Imspector-style ``.msr`` file that **our own reader round-trips** — the inverse
 of :mod:`minflux_viewer.msr.mfxdta` + ``msr_reader.obffile``.
@@ -345,10 +353,19 @@ def write_datasets_msr(path, datasets, *, timestamp: int | None = None,
 
     Either way the processing state travels inside each channel's zarr store
     (``viewer/``), so the file is a complete MINFLUX Viewer document.
+
+    An existing *path* is refused (``FileExistsError``), and so are two
+    datasets with the same DID (``ValueError``): stacks are keyed by DID, so
+    one would silently replace the other.
     """
     from .transplant import TransplantError, template_for, transplant_payloads
     from .viewer_state import build_project_manifest, dataset_viewer_state, write_viewer_state
 
+    out = Path(path)
+    # Never replace a file -- least of all the source acquisition, which the
+    # container copy below reads from.
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(out)
     datasets = list(datasets)
     manifest = build_project_manifest(datasets) if viewer_state else {}
     by_dataset = _roi_records_by_dataset(roi_records)
@@ -358,9 +375,18 @@ def write_datasets_msr(path, datasets, *, timestamp: int | None = None,
             log(message)
 
     channels, stores = [], {}
+    names_by_did: dict[str, str] = {}
     for index, ds in enumerate(datasets):
         channel = channel_from_dataset(ds)
         did = channel.resolved_did()
+        # Stacks are keyed by DID, so a second dataset with the same one (a
+        # duplicate, crop or time channel copies the source's DID) would
+        # silently replace the first one's data.
+        if did in names_by_did:
+            raise ValueError(
+                f"{names_by_did[did]!r} and {channel.name!r} share the acquisition "
+                f"ID {did}; one .msr cannot hold both. Write them to separate files.")
+        names_by_did[did] = channel.name
         store = build_channel_store(channel, did)
         if viewer_state:
             write_viewer_state(store, dataset_viewer_state(
@@ -381,8 +407,9 @@ def write_datasets_msr(path, datasets, *, timestamp: int | None = None,
         else:
             _report(f"[msr] wrote {info['path'].name} from the {template.name} "
                     f"container ({info['stacks']} stacks, "
-                    f"{len(info['swapped'])} payload(s) replaced) — "
-                    "opens in Imspector.")
+                    f"{len(info['swapped'])} payload(s) replaced) — the source's "
+                    "own container, which Imspector has opened before; not "
+                    "verified for this file.")
             return info["path"]
     else:
         _report("[msr] no source .msr to reuse as a container, so the file "
@@ -397,7 +424,6 @@ def write_datasets_msr(path, datasets, *, timestamp: int | None = None,
         stacks.append(ObfStack(payload=blob, name=channel.name,
                                description=channel.name))
     data = obf_bytes(stacks, file_description=json.dumps(did_label))
-    out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(data)
     return out

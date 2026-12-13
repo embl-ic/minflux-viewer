@@ -16,6 +16,7 @@ from minflux_viewer.core.save import (
     columns_to_structured,
     dataset_to_mfx_array,
     flatten_mfx_array,
+    metadata_sidecar_path,
     save_processed,
     spreadsheet_export_columns,
     write_picasso_hdf5,
@@ -246,37 +247,26 @@ def test_snapshot_csv_roundtrips_without_double_z_scaling_factor(tmp_path):
         np.sort(np.asarray(re.loc_nm)[:, 0]), np.sort(cols["xnm"]), atol=1e-2)
 
 
-# --- .msr as a first-class save format ----------------------------------------
-def test_msr_is_a_data_format():
+# --- .msr is reserved for original raw acquisitions ---------------------------
+def test_msr_is_not_a_save_format():
     from minflux_viewer.core.save import _EXT, DATA_FORMATS
-    assert "msr" in DATA_FORMATS and _EXT["msr"] == ".msr"
+    assert "msr" not in DATA_FORMATS and "msr" not in _EXT
 
 
-def test_save_msr_raw_roundtrips(tmp_path):
-    from minflux_viewer.msr import state as S
-    from minflux_viewer.msr.msr_parser import GeneralMSRParser
-
-    ds = _dataset(n=40)
-    written = save_processed(ds, data_path=tmp_path / "out.msr", fmt="msr",
-                             content="raw", include={"recipe": False})
-    out = written[0]
-    assert out.suffix == ".msr" and out.is_file()
-    GeneralMSRParser().parse(str(out), log=lambda *a: None)
-    name = ds.file.name
-    assert name in S.mfx_map                         # one channel written
-    assert S.mfx_map[name].shape[0] == ds.prop.num_loc   # all localizations recovered
-
-
-def test_save_msr_rejects_snapshot(tmp_path):
+@pytest.mark.parametrize("content", ["raw", "snapshot"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_save_msr_refuses_before_changing_data_or_recipe(tmp_path, content, existing):
     ds = _dataset()
-    with pytest.raises(ValueError, match="raw"):
-        save_processed(ds, data_path=tmp_path / "s.msr", fmt="msr", content="snapshot")
-
-
-def test_save_msr_writes_recipe_sidecar_by_default(tmp_path):
-    ds = _dataset()
-    written = save_processed(ds, data_path=tmp_path / "out.msr", fmt="msr", content="raw")
-    assert any(p.name.endswith("_viewer_metadata.json") for p in written)
+    ds.set_z_scaling_factor(0.67, source="test")
+    target = tmp_path / "acquisition.msr"
+    sidecar = metadata_sidecar_path(target)
+    if existing:
+        target.write_bytes(b"original acquisition")
+        sidecar.write_bytes(b"original recipe")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    with pytest.raises(ValueError, match="MSR export is disabled.*original raw"):
+        save_processed(ds, data_path=target, fmt="msr", content=content)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
 def test_picasso_hdf5_export_writes_locs_and_yaml(tmp_path):

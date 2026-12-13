@@ -44,8 +44,9 @@ acquisitions, channels, images and bead (MBM) data. In the reader:
 - *Open in MINFLUX viewer* opens the chosen datasets — several channels either
   as one aligned multi-channel overlay or each as its own dataset.
 
-An `.msr` file saved by MINFLUX Viewer itself skips the reader and reopens with
-its saved processing.
+An `.msr` file written by MINFLUX Viewer (by an earlier version, or by the
+experimental scripting function) skips the reader and reopens with its saved
+processing.
 
 ### What happens after a dataset opens
 
@@ -102,11 +103,14 @@ figure (SVG, PDF).
 - *File › Save* (**Ctrl+S**) writes a MINFLUX Viewer `.zarr` store: the raw
   data together with the processing (filters, ROIs, channel alignment, Z
   scaling), all in one folder.
-- *File › Save As* writes the raw MINFLUX data as `.mat`, `.npy` or `.json`, a
-  custom `.csv` table, or an experimental `.msr`. Processing that the format
-  cannot hold is written next to it as `<name>_viewer_metadata.json`; when the
-  data file is opened again, the viewer offers to apply it (it is never applied
-  silently).
+- *File › Save As* writes the raw MINFLUX data as `.mat`, `.npy` or `.json`, or
+  a custom `.csv` table. Processing that the format cannot hold is written next
+  to it as `<name>_viewer_metadata.json`; when the data file is opened again,
+  the viewer offers to apply it (it is never applied silently).
+- The viewer does not save `.msr`: an `.msr` file is kept for original raw
+  acquisitions. Scripts can write one with the experimental
+  [`mfv.io.save_msr_experimental`](../scripting-api.md#mfviosave_msr_experimental--experimental-msr-writing-since-16),
+  which warns on every call.
 
 ## Preferences and shortcuts
 

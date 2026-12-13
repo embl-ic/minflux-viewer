@@ -71,12 +71,6 @@ Save raw canonical MINFLUX data as .mat, .npy, or .json.
 
 Export chosen attributes as a custom CSV table for another tool (the all-iteration canonical table is written by the MSR reader and by Save / export data > More options).
 
-### Imspector file (.msr)
-
-*File › Save As › Imspector file (.msr)*
-
-Save raw canonical MINFLUX data as an experimental .msr file.
-
 ### Viewer metadata only (.json)
 
 *File › Save As › Viewer metadata only (.json)*

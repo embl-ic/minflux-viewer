@@ -567,11 +567,12 @@ def _migrate_prefs(prefs: dict) -> dict:
                 plot[key] = 0.1
         migrations["v037_metric_overlay_alignment_steps"] = True
     if not migrations.get("v043_msr_export_opt_in"):
-        # The .msr writer is reverse-engineered from the container, so it is now
+        # The .msr writer is reverse-engineered from the container, so it became
         # opt-in rather than on by default. An existing installation has "msr"
         # in its saved list only because it was the old default, not because the
-        # user chose it -- so retire it. Anyone who wants it re-ticks one box,
-        # and .npz goes at the same time (retired as a save format).
+        # user chose it -- so retire it, and .npz with it (retired as a save
+        # format). Since 10 December 2026 no menu offers .msr at all (the writer
+        # is script-only and experimental), so this now only tidies old lists.
         data = prefs.setdefault("data", {})
         formats = data.get("export_formats")
         if isinstance(formats, list):
