@@ -47,6 +47,15 @@ The schema version and physical Zarr version are independent. Unknown schema maj
 versions fail explicitly. Unmarked flat-column and Imspector stores are not guessed
 as application save files.
 
+The format ID names the application; the app version identifies the writer build.
+The creation timestamp includes its timezone and is separate from the original
+acquisition dates retained in the native metadata. Processing-only updates keep
+the original store creation metadata.
+
+Schema 1.x excludes a fixed set of application attributes from raw fingerprints.
+Adding a new root attribute, even with the application prefix, can therefore
+change the fingerprint computed by an older reader.
+
 A project root uses `org.minflux-viewer.project` with its own 1.x logical schema.
 Each child below `datasets/` is still a complete marked
 `org.minflux-viewer.dataset` store, so dataset boundaries remain explicit.
@@ -307,7 +316,7 @@ way.
 ## Processing state beside untouched raw data
 
 The self-contained store is one of two routes. The other is the **metadata
-sidecar** (`<stem>_metadata.json`, `METADATA_JSON_MARKER`), which carries the
+sidecar** (`<stem>_viewer_metadata.json`, `METADATA_JSON_MARKER`), which carries the
 same application state *next to* a raw file this application never rewrites —
 `.mat`, `.npy`, `.csv`, `.json`, `.npz` and `.msr` alike. It is deliberately
 application-specific rather than format-specific: one schema, one reader, no
@@ -317,6 +326,17 @@ in the same JSON shape the Zarr v2 store and the OME-Zarr v3 package use, so a
 ROI means the same thing wherever it is written. `apply_metadata_recipe`
 restores all of it, putting ROIs on `metadata["minflux_viewer_roi_records"]` —
 the same key the Zarr loader uses.
+
+New sidecars include `generated_by` with `name: "minflux-viewer"`, the application
+`version`, and a timezone-aware ISO-8601 `created` timestamp. The universal
+`<stem>_viewer_metadata.json` can accompany
+equivalent MAT, NPY, JSON and CSV exports. Producer information does not affect
+whether their processing recipes are compatible. MAT exports also identify the
+application and version in their descriptive file header; their measurement
+variables and the NPY, JSON and CSV data layouts remain unchanged.
+Reusing a preserved sidecar retains its original producer version and date,
+including when another format is exported later. Rewriting it records the latest
+writer and metadata creation time.
 
 ## Images
 

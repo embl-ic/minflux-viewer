@@ -36,7 +36,11 @@ def test_stem_identity_uses_a_physical_file_name_not_a_friendly_label():
     assert not acquisition_record_match({"data_stem": "run", "msr_dataset_did": "original"}, ds).accepted
 
 
-def test_metadata_payload_has_no_output_format_binding():
+def test_metadata_payload_has_no_output_format_binding(monkeypatch):
+    from minflux_viewer.core import save
+
+    fixed_now = save.datetime.now()
+    monkeypatch.setattr(save, "datetime", SimpleNamespace(now=lambda: fixed_now))
     ds = canonical_dataset(_mfx(60, seed=2), name="one", folder="", mbm=None, mbm_meta=None)
     payloads = [build_metadata(ds, data_filename="run." + extension) for extension in ("npy", "mat", "json", "csv")]
     assert all(payload == payloads[0] for payload in payloads)

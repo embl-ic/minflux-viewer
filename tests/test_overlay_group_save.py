@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -82,12 +83,15 @@ def test_a_group_of_one_is_not_a_group():
     assert OS.overlay_from_metadata(None) is None
 
 
-def test_the_block_is_an_addition_not_a_change(tmp_path):
+def test_the_block_is_an_addition_not_a_change(tmp_path, monkeypatch):
     """A reader that does not know the key must be unaffected, and identity
     still comes from the same three signals."""
+    from minflux_viewer.core import save
     from minflux_viewer.core.metadata_match import sidecar_identity
     from minflux_viewer.core.save import build_metadata, is_metadata_json_payload
 
+    fixed_now = save.datetime.now()
+    monkeypatch.setattr(save, "datetime", SimpleNamespace(now=lambda: fixed_now))
     ds = _dataset("ch1", "did-1")
     block = OS.overlay_block(_group(), ["a.mat", "b.mat", "c.mat"], index=0)
     with_block = build_metadata(ds, data_filename="a.mat", overlay=block)

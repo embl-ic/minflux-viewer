@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Flat MAT/NPY/JSON/CSV exports record application name, version and creation
+  date in their universal metadata sidecar; MAT also labels its descriptive
+  header. Preserved shared sidecars retain their original producer information.
+  Zarr keeps its existing format/version/date attributes so processing-only
+  updates remain compatible with older versions.
+
 - MSR Reader adds files and folders through one multi-select menu. Input
   selection stays separate from explicit parsing. File numbers, folder ranges,
   file-group shading and configurable filename omission organize both panes.

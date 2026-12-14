@@ -889,6 +889,13 @@ Older extension-bearing sidecars remain readable as a fallback; the universal
 sidecar takes precedence. The viewer keeps its usual recipe
 confirmation; scripts explicitly opt in with `mfv.io.load(..., apply_sidecar=True)`.
 
+The sidecar's `generated_by` block records `name: "minflux-viewer"`, the running
+application `version`, and `created` as a timezone-aware ISO-8601 timestamp.
+It describes the metadata writer, separately from the original acquisition date.
+A preserved shared sidecar keeps its original producer version and date even if
+another format is added later; rewriting it refreshes that information. This
+block is ignored when checking processing-recipe compatibility.
+
 Numeric JSON uses standard JSON `null` for NaN and either infinity. Both JSON
 readers restore these as NaN; the sign of infinity is not retained. Finite
 numbers retain round-trip precision. Writing uses bounded chunks; large text

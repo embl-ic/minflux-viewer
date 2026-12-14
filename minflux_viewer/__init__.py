@@ -3,6 +3,7 @@
 from pathlib import Path
 
 __version__ = "0.4.5"
+__app_name__ = "minflux-viewer"
 __author__  = "Ziqiang Huang"
 __email__   = "ziqiang.huang@embl.de"
 __license__ = "MIT"
