@@ -36,6 +36,17 @@
   CSV with its recipe, and the experimental `.msr` writer) now also refuses a
   file that another program creates while the save runs, instead of replacing
   it, and refuses a link at the destination name rather than writing through it.
+- Saving a Zarr store, a sealed package, batch output or a script no longer fails
+  when Windows refuses for a moment to put the finished folder or file in place
+  ("Access is denied"), because another program is reading a file there. The save
+  tries again for up to one second. A Zarr or batch save moves and removes only
+  folders that it can show to be its own.
+- Saved files have the access rights of the folder they are saved in. On Windows,
+  version 0.4.5 saved flat files (NPY, MAT, JSON, CSV, Picasso), their recipes and
+  batch output folders so that only the person who saved them, and administrators,
+  could open them. Sealed Zarr packages (`.zarr.zip`) and the processing state of an
+  updated Zarr store have had this since 0.4.2. Files saved earlier keep those
+  rights: save them again, or copy them, to correct it.
 - Script Editor: `print` output and warnings from background tasks while a
   script runs are shown by the GUI thread (when it next processes events, at
   the latest after the script returns) instead of being written into the window

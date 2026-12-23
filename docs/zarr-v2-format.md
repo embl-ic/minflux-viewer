@@ -185,8 +185,38 @@ and is reattached to the session ROI store with the new dataset index on load.
   overlay. Its live transform, order and LUT are saved per channel. DID-linked MSR
   images are embedded automatically.
 - A complete replacement is transactional at directory level: write and validate a
-  same-filesystem temporary store, move an existing target aside, replace it, then
-  remove the backup. A failed replacement restores the previous store.
+  same-filesystem temporary store, move an existing target aside to a hidden
+  `.<name>.backup-<id>` beside it, install the new store, then remove the backup. A
+  failed replacement restores the previous store.
+- A save moves or removes nothing it cannot show to be its own. Before anything
+  moves, the save records the directory: its own file-system identity, the identity
+  of each entry directly inside it, and the type, size and modification time of
+  every entry below it. Links and junctions are recorded, never followed. A
+  directory moves only while it still matches its record. If another program
+  replaced or changed the store, or created something at a name that was free, the
+  save is refused and that object is left in place. After each move the result is
+  checked again. If a different object stands at the new name in the instant after
+  the save's own move, it is left where it is and the error says so; nothing found
+  at a public name is ever moved into a folder that is about to be removed. A
+  previous store is restored only while it still matches its record; a missing or
+  changed backup is reported rather than restored.
+- Removal follows the same record. A backup, or a group being rolled back, is first
+  renamed to a hidden `…discard-<id>` name, so a removal that stops part-way never
+  leaves a partial copy under the old name. Only the files and folders that were
+  recorded are then deleted, each checked just before. A file another program
+  changed, or a folder it added to, survives and is reported. The temporary store
+  is removed only while it is the directory this save created.
+- A saved store or package has the access rights of the folder it is saved in. The
+  temporary store is created with those rights, because a moved directory keeps the
+  rights it was created with.
+- Windows denies a directory move while another program, such as an indexer or
+  virus scanner, briefly holds a file inside it open. That denial is retried for at
+  most one second, and only while the directory still matches its record; it is
+  checked again after every wait. Removal waits out such a reader in the same way.
+  So does replacing an existing sealed package, which is one file, as long as the
+  old and the new file both stay as they were at the first denial.
+  If clean-up still cannot finish, the save's own error is kept and the leftover
+  directory is reported.
 - With `overwrite=False`, complete dataset/project stores and sealed packages
   refuse any destination created during the save, without backing it up or
   deleting its contents. A link or junction at the output name is also refused.
@@ -204,6 +234,46 @@ and is reattached to the session ROI store with the new dataset index on load.
   transactionally replaced. Raw Zarr chunks and embedded OME-TIFF files remain in
   place. Existing image manifests and unknown optional viewer extensions are carried
   forward; adding/replacing an embedded image requires a complete replacement.
+- A dataset store inside a project (`datasets/<id>/`) is not updated on its own:
+  that would leave the project's datasets from different saves. The
+  processing-only update of the whole project is used instead.
+- Every save writes one id, `_minflux_viewer_generation`, to the attributes of each
+  `viewer/` group it creates and of each payload group inside it (`metadata`,
+  `state`, `derived`, `derived_last`, `project`, `images`, `rois`). The root and
+  every member of a project share it. If a processing-only update fails, each
+  installed group is moved away and each previous group returns to a free name;
+  nothing another program created is removed. An update that can neither complete
+  nor be undone leaves a note, `.viewer.unresolved-<id>.txt`, in the store. This
+  happens when an installed group no longer matches its record, or a previous group
+  cannot return. The note names every path involved. A previous group that could
+  not return stays beside its place as `.viewer.backup-<id>`. The store, or for a
+  project the project and each of its datasets, does not open while the note
+  exists, and no save replaces anything in it: neither a processing-only update
+  nor a complete replacement. Once the processing state has been recovered by
+  hand, removing the note opens the store again.
+- A load takes all processing groups from one save. A payload group marked with a
+  save other than its `viewer/` group's, a project whose groups disagree, or a
+  dataset store whose `viewer/` is missing while a backup exists can mean the
+  store changed while it was being read, or that an earlier update was
+  interrupted. A read also counts as disturbed when the identity or modification
+  time of the store directory, of its `datasets/` directory or of a project member
+  changed during it. A disturbed read is repeated after a short wait, up to four
+  reads in all. A store whose groups still disagree on the last read, while
+  nothing changed, is refused. The error lists each `.viewer.backup-`
+  copy, whether it looks complete, and which save it and the other groups hold.
+  Only a complete copy from the save the other groups belong to can take the
+  place of the group beside it. The error does not promise that any copy is
+  usable. Stores written before generations existed carry none and open as
+  before; a payload group without an id is accepted.
+- These checks compare what the file system reports. A change within one tick of
+  its clock (about 16 ms on Windows) can go unnoticed by the read check, as can
+  any change on a file system that keeps no directory modification time, such as
+  FAT. FAT and exFAT can give a directory a new identity when it is renamed; a
+  moved directory is then recognised by the identities of the entries inside it.
+  A copy that reproduces every recorded identity, size and time cannot be told
+  apart. A file such as `Thumbs.db` or `.DS_Store` that a file browser writes into
+  a store makes it differ from its record. A save then refuses to move it and
+  leaves it in place.
 - Arrays use Blosc/LZ4 with byte shuffle and approximately 1 MiB row chunks.
 
 ## Current UI

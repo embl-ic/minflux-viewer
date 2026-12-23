@@ -14,7 +14,7 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
+import time
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -22,7 +22,17 @@ from typing import Any
 
 import numpy as np
 
-from .file_transactions import publish_new, publish_new_directory
+from .file_transactions import (
+    DirectoryPin,
+    StagingDirectory,
+    discard_directory,
+    install_directory,
+    move_aside,
+    pin_directory,
+    publish_new,
+    replace_file,
+    retire_directory,
+)
 
 FORMAT_ID = "org.minflux-viewer.dataset"
 SCHEMA_VERSION = "1.0.0"
@@ -38,6 +48,18 @@ ROLES_ATTR = "_minflux_viewer_roles"
 FIELD_META_ATTR = "_minflux_viewer_field_metadata"
 PAYLOAD_ATTR = "_minflux_viewer_payload"
 RAW_FINGERPRINT_ATTR = "_minflux_viewer_raw_sha256"
+#: One id per save, on every ``viewer`` group that save wrote and on each of
+#: their payload groups. It lives only in processing state, never in the
+#: raw-fingerprinted attributes.
+GENERATION_ATTR = "_minflux_viewer_generation"
+#: The previous ``viewer`` group while a processing-only update runs.
+_VIEWER_BACKUP_PREFIX = ".viewer.backup-"
+#: A group being removed: a completed update's backup or a rolled-back install.
+_VIEWER_DISCARD_PREFIX = ".viewer.discard-"
+#: A note an update that could not be completed or undone leaves in the store.
+_UNRESOLVED_PREFIX = ".viewer.unresolved-"
+#: Waits before reading a store again that changed while it was being read.
+_READ_RETRY_DELAYS = (0.05, 0.2, 0.5)
 
 _RESERVED_ATTRS = {
     FORMAT_ATTR,
@@ -69,6 +91,39 @@ _DATETIME_REF = "__minflux_viewer_datetime__"
 
 class MinfluxZarrError(ValueError):
     """Raised when a store is not a supported MINFLUX Viewer Zarr dataset."""
+
+
+class _ReadRaced(MinfluxZarrError):
+    """What one read saw does not belong to a single save."""
+
+
+class _ReadCheck:
+    """The save every processing group of one read must belong to.
+
+    The first generation seen (a project's manifest group, or a dataset's
+    ``viewer``) sets it; any ``viewer`` group read later that carries another
+    raises _ReadRaced, and so does a payload group marked with another. A
+    payload group without a mark (written before marks existed, or added by
+    another program) is accepted. Stores written before generations existed
+    carry none at all.
+    """
+
+    _UNSET = object()
+
+    def __init__(self) -> None:
+        self.expected: Any = self._UNSET
+
+    def see(self, value: Any, where: str) -> None:
+        if self.expected is self._UNSET:
+            self.expected = value
+        elif value != self.expected:
+            raise _ReadRaced(
+                f"{where} belongs to save {value!r}, the rest to {self.expected!r}")
+
+    def see_part(self, value: Any, where: str) -> None:
+        """A payload group's mark, if it has one."""
+        if value is not None:
+            self.see(value, where)
 
 
 @dataclasses.dataclass
@@ -242,41 +297,75 @@ def _decode_payload(value: Any, arrays_group) -> Any:
     return {str(key): _decode_payload(item, arrays_group) for key, item in value.items()}
 
 
-def _write_payload(parent, name: str, payload: Any) -> None:
+def _tagged(attrs: dict, generation: str | None) -> dict:
+    if generation is not None:
+        attrs[GENERATION_ATTR] = generation
+    return attrs
+
+
+def _fresh_attrs(node) -> dict:
+    """A group's attributes as stored now; zarr caches them per group object."""
+    key = f"{node.path}/.zattrs" if node.path else ".zattrs"
+    try:
+        value = json.loads(node.store[key])
+    except KeyError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_payload(parent, name: str, payload: Any, generation: str | None = None) -> None:
     group = parent.require_group(name)
     arrays = group.require_group("arrays")
-    group.attrs[PAYLOAD_ATTR] = _encode_payload(payload, arrays, [0], path=name)
+    group.attrs.update(_tagged(
+        {PAYLOAD_ATTR: _encode_payload(payload, arrays, [0], path=name)}, generation))
 
 
-def _read_payload(parent, name: str, default: Any) -> Any:
+def _read_payload(parent, name: str, default: Any, check: _ReadCheck | None = None) -> Any:
+    """Decode one payload group; with *check*, it must belong to that save
+    when its attributes are read and again once its arrays are."""
     if name not in parent:
         return default
     group = parent[name]
-    payload = group.attrs.get(PAYLOAD_ATTR, default)
+    if check is None:
+        payload = group.attrs.get(PAYLOAD_ATTR, default)
+    else:
+        attrs = _fresh_attrs(group)
+        check.see_part(attrs.get(GENERATION_ATTR), group.path)
+        payload = attrs.get(PAYLOAD_ATTR, default)
     arrays = group["arrays"] if "arrays" in group else {}
-    return _decode_payload(payload, arrays)
+    value = _decode_payload(payload, arrays)
+    if check is not None:
+        check.see_part(_fresh_attrs(group).get(GENERATION_ATTR), group.path)
+    return value
 
 
-def _write_attr_store(parent, name: str, store) -> None:
+def _write_attr_store(parent, name: str, store, generation: str | None = None) -> None:
     group = parent.require_group(name)
     mapping: dict[str, str] = {}
     for index, (key, value) in enumerate(store.items() if store is not None else []):
         node = f"a{index:06d}"
         _write_array(group, node, value)
         mapping[node] = str(key)
-    group.attrs["names"] = mapping
+    group.attrs.update(_tagged({"names": mapping}, generation))
 
 
-def _read_attr_store(parent, name: str) -> dict[str, np.ndarray]:
+def _read_attr_store(parent, name: str,
+                     check: _ReadCheck | None = None) -> dict[str, np.ndarray]:
     if name not in parent:
         return {}
     group = parent[name]
-    mapping = dict(group.attrs.get("names", {}))
-    return {
+    attrs = _fresh_attrs(group) if check is not None else group.attrs.asdict()
+    if check is not None:
+        check.see_part(attrs.get(GENERATION_ATTR), group.path)
+    mapping = dict(attrs.get("names", {}))
+    values = {
         str(original): np.asarray(group[node][:])
         for node, original in mapping.items()
         if node in group
     }
+    if check is not None:
+        check.see_part(_fresh_attrs(group).get(GENERATION_ATTR), group.path)
+    return values
 
 
 def capture_native_zarr_metadata(ds, store) -> None:
@@ -579,32 +668,40 @@ def _store_raw_fingerprint(root) -> str:
     ))
 
 
-def _write_dataset_viewer(root, ds, *, roi_records=None, image_records=None) -> None:
-    """Write only the application-owned portion of one dataset store."""
+def _write_dataset_viewer(root, ds, *, generation: str, roi_records=None,
+                          image_records=None) -> None:
+    """Write only the application-owned portion of one dataset store.
+
+    The ``viewer`` group and each payload group in it carry *generation*.
+    """
     viewer = root.require_group("viewer")
-    viewer.attrs[COMPONENT_ATTR] = "minflux_viewer_processing"
-    _write_payload(viewer, "dataset", _writer_info(ds))
+    viewer.attrs.update({COMPONENT_ATTR: "minflux_viewer_processing",
+                         GENERATION_ATTR: generation})
+    _write_payload(viewer, "dataset", _writer_info(ds), generation)
     metadata = {
         str(key): value
         for key, value in ds.metadata.items()
         if key not in _NATIVE_METADATA_KEYS | _COMPONENT_ARRAY_METADATA_KEYS
     }
-    _write_payload(viewer, "metadata", metadata)
-    _write_payload(viewer, "state", dict(ds.state))
+    _write_payload(viewer, "metadata", metadata, generation)
+    _write_payload(viewer, "state", dict(ds.state), generation)
     if roi_records:
-        _write_payload(viewer, "rois", list(roi_records))
+        _write_payload(viewer, "rois", list(roi_records), generation)
     if image_records:
-        _write_payload(viewer, "images", list(image_records))
-    _write_attr_store(viewer, "derived", ds.derived)
-    _write_attr_store(viewer, "derived_last", ds.derived_last)
+        _write_payload(viewer, "images", list(image_records), generation)
+    _write_attr_store(viewer, "derived", ds.derived, generation)
+    _write_attr_store(viewer, "derived_last", ds.derived_last, generation)
 
 
-def _write_store(ds, target: Path, *, roi_records=None) -> None:
+def _write_store(ds, target: Path, *, roi_records=None, generation: str | None = None) -> None:
+    """Write a complete store into *target*, which is absent or a new, empty staging folder."""
     zarr, _Blosc = _zarr_modules()
     from .save import dataset_to_mfx_columns
 
     store = zarr.DirectoryStore(str(target))
-    root = zarr.group(store=store, overwrite=True)
+    # Never overwrite=True: zarr then deletes and recreates the folder itself, and
+    # StagingDirectory no longer recognises it when a failed save is cleaned up.
+    root = zarr.group(store=store)
     _copy_native_attrs(root, ds.metadata.get("native_zarr_root_attrs"))
     root.attrs[FORMAT_ATTR] = FORMAT_ID
     root.attrs[SCHEMA_ATTR] = SCHEMA_VERSION
@@ -662,7 +759,8 @@ def _write_store(ds, target: Path, *, roi_records=None) -> None:
                 search["points"], ds.metadata.get("native_zarr_search_points_attrs")
             )
 
-    _write_dataset_viewer(root, ds, roi_records=roi_records)
+    _write_dataset_viewer(root, ds, roi_records=roi_records,
+                          generation=generation or uuid.uuid4().hex)
 
 
 def _validate_store(path: Path) -> None:
@@ -772,13 +870,14 @@ def _export_embedded_images(
     return records
 
 
-def _write_image_manifest(store_path: Path, records: list[dict]) -> None:
+def _write_image_manifest(store_path: Path, records: list[dict],
+                          generation: str | None = None) -> None:
     if not records:
         return
     zarr, _Blosc = _zarr_modules()
     root = zarr.open_group(str(store_path), mode="a")
     viewer = root.require_group("viewer")
-    _write_payload(viewer, "images", records)
+    _write_payload(viewer, "images", records, generation)
 
 
 def _stored_image_records(path: Path) -> list[dict]:
@@ -827,34 +926,138 @@ def _stored_raw_fingerprint(path: Path) -> str:
     return actual
 
 
-def _remove_path(path: Path) -> None:
-    if path.is_dir():
-        shutil.rmtree(path)
-    elif path.exists():
-        path.unlink()
+@dataclasses.dataclass
+class _ViewerSwap:
+    """One ``viewer`` group of a processing-only update, from install to undo.
+
+    ``recorded`` is the old group as the update recorded it before reading it
+    (None if there was none). Each later step keeps its own record:
+    ``backup_pin`` once the old group has moved aside, ``installed`` once the
+    staged group holds the name. Every step checks a group against its record
+    before touching it.
+    """
+
+    staged: Path
+    target: Path
+    recorded: DirectoryPin | None
+    backup: Path | None = None
+    backup_pin: DirectoryPin | None = None
+    installed: DirectoryPin | None = None
 
 
-def _replace_viewer_directories(replacements: list[tuple[Path, Path]]) -> None:
-    """Install staged viewer directories as one rollback-capable transaction."""
-    journal: list[tuple[Path, Path | None]] = []
+def _replace_viewer_directories(root: Path, swaps: list[_ViewerSwap]) -> None:
+    """Install staged viewer groups as one transaction that deletes no data.
+
+    Each old group moves to a private backup name, only while it still holds
+    exactly what the update recorded, and its staged successor is installed
+    with a non-replacing move. If any step fails, every begun swap is undone in
+    reverse order, continuing past failures: an installation is removed only
+    while it holds exactly what this update put there, and a backup returns
+    only while it is unchanged and its name is vacant. Whatever cannot be
+    undone stays where it is and is reported, with every location, in a
+    MinfluxZarrError raised from the original failure; a note left in *root*
+    keeps the store from opening until that is resolved. Once every group is
+    installed, the backups are removed (see retire_directory).
+    """
+    staged: list[DirectoryPin] = []
+    for swap in swaps:
+        pin = pin_directory(swap.staged)
+        if pin is None:
+            raise MinfluxZarrError(f"The prepared processing state {swap.staged} is missing.")
+        staged.append(pin)
+    begun: list[_ViewerSwap] = []
     try:
-        for staged, target in replacements:
-            backup = None
-            if target.exists():
-                backup = target.with_name(f".{target.name}.backup-{uuid.uuid4().hex}")
-                os.replace(target, backup)
-            journal.append((target, backup))
-            os.replace(staged, target)
-    except Exception:
-        for target, backup in reversed(journal):
-            _remove_path(target)
-            if backup is not None and backup.exists():
-                os.replace(backup, target)
+        for swap, staged_pin in zip(swaps, staged):
+            begun.append(swap)
+            if swap.recorded is not None:
+                backup = swap.target.with_name(f"{_VIEWER_BACKUP_PREFIX}{uuid.uuid4().hex}")
+                swap.backup_pin = move_aside(swap.target, backup, swap.recorded)
+                swap.backup = backup
+            swap.installed = install_directory(swap.staged, swap.target, staged_pin)
+    except Exception as exc:
+        unresolved = _undo_viewer_swaps(begun)
+        if getattr(exc, "left_at", None) is not None:
+            unresolved.insert(0, str(exc))
+        if unresolved:
+            message = (
+                "The processing-only update failed and could not be completely "
+                "undone. " + " ".join(unresolved) + " Raw data are unchanged and "
+                "nothing another program created was removed.")
+            raise MinfluxZarrError(message + _record_unresolved(root, message)) from exc
         raise
-    else:
-        for _target, backup in journal:
-            if backup is not None:
-                _remove_path(backup)
+    for swap in swaps:
+        if swap.backup is not None and swap.backup_pin is not None:
+            retire_directory(swap.backup, swap.backup_pin, swap.backup.with_name(
+                f"{_VIEWER_DISCARD_PREFIX}{uuid.uuid4().hex}"))
+
+
+def _undo_viewer_swaps(begun: list[_ViewerSwap]) -> list[str]:
+    """Undo begun swaps in reverse; return what could not be undone."""
+    unresolved: list[str] = []
+    for swap in reversed(begun):
+        kept = (f" This update had moved its previous processing state to {swap.backup}."
+                if swap.backup is not None else "")
+        if swap.installed is not None:
+            discard = swap.target.with_name(f"{_VIEWER_DISCARD_PREFIX}{uuid.uuid4().hex}")
+            try:
+                moved = move_aside(swap.target, discard, swap.installed)
+            except OSError as exc:
+                unresolved.append(
+                    f"{swap.target} still holds this update's processing state or "
+                    f"another program's data and was left in place: {exc}{kept}")
+                continue
+            discard_directory(discard, moved)
+        if swap.backup is None or swap.backup_pin is None:
+            continue
+        try:
+            install_directory(swap.backup, swap.target, swap.backup_pin)
+        except OSError as exc:
+            unresolved.append(f"{swap.target} could not be restored: {exc}{kept}")
+    return unresolved
+
+
+def _refuse_save_over_unresolved(store: Path) -> None:
+    """Replace nothing in a store that an earlier update could not complete or
+    undo (see _record_unresolved), or whose enclosing project holds such a
+    note: what that update kept there may be another program's data."""
+    places = [store]
+    project = _enclosing_project(store)
+    if project is not None:
+        places.append(project)
+    notes = [note for place in places for note in sorted(place.glob(f"{_UNRESOLVED_PREFIX}*"))]
+    if notes:
+        raise MinfluxZarrError(
+            f"An earlier save of '{store.name}' could not be completed or undone and "
+            f"left the note {notes[0]}. What it kept may not be its own, so nothing was "
+            "changed: recover its processing state and remove the note first, or save "
+            "to another name.")
+
+
+def _record_unresolved(root: Path, message: str) -> str:
+    """Leave *message* in the store *root*, which then does not open until it
+    is removed; return the sentence that tells the caller so."""
+    note = root / f"{_UNRESOLVED_PREFIX}{uuid.uuid4().hex}.txt"
+    try:
+        with open(note, "x", encoding="utf-8") as handle:
+            handle.write(message + "\n")
+    except OSError as exc:
+        return f" This could not be noted in the store ({exc})."
+    return (" The store does not open until its processing state is recovered and "
+            f"the note {note} is removed.")
+
+
+def _enclosing_project(path: Path) -> Path | None:
+    """The project directory that *path* is a dataset of, if any."""
+    if path.parent.name != "datasets":
+        return None
+    project = path.parent.parent
+    try:
+        attrs = json.loads((project / ".zattrs").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(attrs, dict) and attrs.get(FORMAT_ATTR) == PROJECT_FORMAT_ID:
+        return project
+    return None
 
 
 def _preserve_unknown_viewer_content(
@@ -889,8 +1092,22 @@ def update_minflux_zarr_viewer(
     roi_records=None,
     image_specs=None,
 ) -> Path:
-    """Replace only ``viewer/`` after proving the canonical raw data matches."""
+    """Replace only ``viewer/`` after proving the canonical raw data matches.
+
+    A dataset of a project is refused: updated alone, it would no longer
+    belong to the same save as the rest of the project. Save the project with
+    update_minflux_zarr_project_viewer instead.
+    """
     target = Path(path).resolve()
+    recorded = pin_directory(target / "viewer")      # before anything reads it
+    project = _enclosing_project(target)
+    if project is not None:
+        raise MinfluxZarrError(
+            f"'{target.name}' is a dataset of the project '{project.name}'. Updating "
+            "its processing state alone would leave the project's datasets from "
+            "different saves, so nothing was changed; save the whole project "
+            "instead (update_minflux_zarr_project_viewer).")
+    _refuse_save_over_unresolved(target)
     zarr, _Blosc = _zarr_modules()
     root = zarr.open_group(str(target), mode="r")
     if root.attrs.get(FORMAT_ATTR) != FORMAT_ID:
@@ -907,8 +1124,8 @@ def update_minflux_zarr_viewer(
     image_records = _stored_image_records(target)
     _ensure_requested_images_are_present(image_records, image_specs)
 
-    temp = Path(tempfile.mkdtemp(prefix=f".{target.name}.viewer-tmp-", dir=target.parent))
-    try:
+    staging = StagingDirectory(target.parent, f".{target.name}.viewer-tmp-")
+    with staging as temp:
         staged_root = temp / "dataset"
         staged = zarr.group(store=zarr.DirectoryStore(str(staged_root)), overwrite=True)
         _write_dataset_viewer(
@@ -916,6 +1133,7 @@ def update_minflux_zarr_viewer(
             ds,
             roi_records=roi_records,
             image_records=image_records,
+            generation=uuid.uuid4().hex,
         )
         _preserve_unknown_viewer_content(
             target / "viewer",
@@ -925,10 +1143,9 @@ def update_minflux_zarr_viewer(
                 "derived", "derived_last",
             },
         )
-        _replace_viewer_directories([(staged_root / "viewer", target / "viewer")])
-    finally:
-        if temp.exists():
-            shutil.rmtree(temp)
+        staging.seal()
+        _replace_viewer_directories(
+            target, [_ViewerSwap(staged_root / "viewer", target / "viewer", recorded)])
     return target
 
 
@@ -980,7 +1197,7 @@ def pack_minflux_zarr(store_path, zip_path=None) -> Path:
             for item in sorted(source.rglob("*")):
                 if item.is_file():
                     archive.write(item, item.relative_to(source).as_posix())
-        os.replace(temp, target)
+        replace_file(temp, target)
     finally:
         if temp.exists():
             temp.unlink()
@@ -997,9 +1214,10 @@ def unpack_minflux_zarr(zip_path, out_dir=None) -> Path:
     name = source.name[:-len(ZIP_SUFFIX)] + ".zarr" if is_zipped_store(source)         else source.stem
     target = Path(out_dir) / name if out_dir else source.with_name(name)
     target = _resolve_output_path(target, overwrite=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
 
-    temp = target.with_name(f".{target.name}.tmp-{uuid.uuid4().hex}")
-    try:
+    staging = StagingDirectory(target.parent, f".{target.name}.tmp-")
+    with staging as temp:
         with zipfile.ZipFile(source) as archive:
             seen: set[str] = set()
             for info in archive.infolist():
@@ -1010,10 +1228,7 @@ def unpack_minflux_zarr(zip_path, out_dir=None) -> Path:
                         "than repacking and its contents are ambiguous.")
                 seen.add(info.filename)
             archive.extractall(temp)
-        publish_new_directory(temp, target)
-    finally:
-        if temp.exists():
-            shutil.rmtree(temp, ignore_errors=True)
+        install_directory(temp, target, staging.seal())
     return target
 
 
@@ -1051,9 +1266,11 @@ def write_minflux_zarr_package(
         raise MinfluxZarrError(
             f"Package path exists and is not a file: {target}")
 
-    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-",
-                                    dir=str(target.parent)))
-    try:
+    # Until the package is packed, a failure removes the staging folder as a
+    # whole, while it is still the folder made here; from then on, only what
+    # was prepared in it is removed (see StagingDirectory).
+    prepared = StagingDirectory(target.parent, f".{target.name}.tmp-")
+    with prepared as staging:
         store = staging / (target.name[: -len(ZIP_SUFFIX)] + ".zarr")
         if len(members) > 1:
             write_minflux_zarr_project(
@@ -1066,13 +1283,44 @@ def write_minflux_zarr_package(
                 image_specs=image_specs,
             )
         packed = pack_minflux_zarr(store, staging / target.name)
+        prepared.seal()
         if overwrite:
-            os.replace(packed, target)
+            replace_file(packed, target)
         else:
             publish_new(packed, target)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
     return target
+
+
+def _restore_store(backup: Path, backup_pin: DirectoryPin, target: Path) -> None:
+    """Return the original store, only while it is unchanged and *target* vacant."""
+    try:
+        install_directory(backup, target, backup_pin)
+    except OSError as exc:
+        raise MinfluxZarrError(
+            f"{target} could not be restored: {exc} This save had moved the original "
+            f"store to {backup}; check that it is still complete there before using it."
+        ) from exc
+
+
+def _move_store_aside(target: Path,
+                      recorded: DirectoryPin | None) -> tuple[Path, DirectoryPin] | None:
+    """Move the store this save replaces to a private backup name.
+
+    Only the store *recorded* before the save began moves, and only while it
+    still holds exactly what was recorded. None if there was none, or it is
+    gone: the new store is then installed without replacing anything, and
+    anything another program put at *target* is refused.
+    """
+    if recorded is None or not os.path.lexists(target):
+        return None
+    backup = target.with_name(f".{target.name}.backup-{uuid.uuid4().hex}")
+    return backup, move_aside(target, backup, recorded)
+
+
+def _retire_store(backup: Path, backup_pin: DirectoryPin, target: Path) -> None:
+    """Remove the replaced store once the new one is installed (see retire_directory)."""
+    retire_directory(backup, backup_pin,
+                     target.with_name(f".{target.name}.discard-{uuid.uuid4().hex}"))
 
 
 def write_minflux_zarr(
@@ -1098,37 +1346,30 @@ def write_minflux_zarr(
         return update_minflux_zarr_viewer(
             ds, target, roi_records=roi_records, image_specs=image_specs,
         )
+    # The store this save replaces; anything else at the name later is refused.
+    recorded = pin_directory(target) if overwrite else None
+    if recorded is not None:
+        _refuse_save_over_unresolved(target)
+    generation = uuid.uuid4().hex
 
-    temp = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=str(target.parent)))
-    backup: Path | None = None
-    try:
-        _write_store(ds, temp, roi_records=roi_records)
+    staging = StagingDirectory(target.parent, f".{target.name}.tmp-")
+    with staging as temp:
+        _write_store(ds, temp, roi_records=roi_records, generation=generation)
         image_records = _export_embedded_images(
             temp, [ds], ["d000000"], [temp], image_specs,
         )
-        _write_image_manifest(temp, image_records)
+        _write_image_manifest(temp, image_records, generation)
         _validate_store(temp)
-        if not overwrite:
-            publish_new_directory(temp, target)
-            return target
-        if target.exists():
-            backup = target.with_name(f".{target.name}.backup-{uuid.uuid4().hex}")
-            os.replace(target, backup)
+        pin = staging.seal()
+        aside = _move_store_aside(target, recorded)
         try:
-            os.replace(temp, target)
+            install_directory(temp, target, pin)
         except Exception:
-            if backup is not None and backup.exists() and not target.exists():
-                os.replace(backup, target)
-                backup = None
+            if aside is not None:
+                _restore_store(*aside, target)
             raise
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup)
-            backup = None
-    finally:
-        if temp.exists():
-            shutil.rmtree(temp)
-        if backup is not None and backup.exists() and target.exists():
-            shutil.rmtree(backup)
+        if aside is not None:
+            _retire_store(*aside, target)
     return target
 
 
@@ -1159,17 +1400,20 @@ def _write_project_viewer(
     dataset_ids: list[str],
     *,
     name: str | None,
+    generation: str,
     roi_records=None,
     image_records=None,
 ) -> None:
     """Write only the application-owned portion of a project store."""
     viewer = root.require_group("viewer")
-    viewer.attrs[COMPONENT_ATTR] = "minflux_viewer_project"
-    _write_payload(viewer, "project", _project_manifest(datasets, dataset_ids, name=name))
+    viewer.attrs.update({COMPONENT_ATTR: "minflux_viewer_project",
+                         GENERATION_ATTR: generation})
+    _write_payload(viewer, "project", _project_manifest(datasets, dataset_ids, name=name),
+                   generation)
     if roi_records:
-        _write_payload(viewer, "rois", list(roi_records))
+        _write_payload(viewer, "rois", list(roi_records), generation)
     if image_records:
-        _write_payload(viewer, "images", list(image_records))
+        _write_payload(viewer, "images", list(image_records), generation)
 
 
 def update_minflux_zarr_project_viewer(
@@ -1183,6 +1427,8 @@ def update_minflux_zarr_project_viewer(
     """Replace project/child viewer groups after matching every raw member."""
     members = list(datasets)
     target = Path(path).resolve()
+    root_recorded = pin_directory(target / "viewer")   # before anything reads it
+    _refuse_save_over_unresolved(target)
     zarr, _Blosc = _zarr_modules()
     root = zarr.open_group(str(target), mode="r")
     if root.attrs.get(FORMAT_ATTR) != PROJECT_FORMAT_ID or "viewer" not in root:
@@ -1192,6 +1438,12 @@ def update_minflux_zarr_project_viewer(
         )
     manifest = _read_payload(root["viewer"], "project", {})
     specs = list(manifest.get("datasets") or []) if isinstance(manifest, dict) else []
+    # Each member's group as it is before anything below reads it.
+    member_recorded = {
+        str(spec.get("id") or ""): pin_directory(
+            target / "datasets" / str(spec.get("id") or "") / "viewer")
+        for spec in specs
+    }
     if len(specs) != len(members):
         raise MinfluxZarrError(
             f"Existing project has {len(specs)} dataset(s), but this save has "
@@ -1241,9 +1493,12 @@ def update_minflux_zarr_project_viewer(
         if saved_id in id_remap:
             payload["dataset_id"] = id_remap[saved_id]
         remapped_rois.append(payload)
+    # One generation for every group this update writes: a reopened project
+    # whose groups disagree holds parts of different saves.
+    generation = uuid.uuid4().hex
 
-    temp = Path(tempfile.mkdtemp(prefix=f".{target.name}.viewer-tmp-", dir=target.parent))
-    try:
+    staging = StagingDirectory(target.parent, f".{target.name}.viewer-tmp-")
+    with staging as temp:
         staged_project = temp / "project"
         staged_root = zarr.group(
             store=zarr.DirectoryStore(str(staged_project)), overwrite=True
@@ -1253,6 +1508,7 @@ def update_minflux_zarr_project_viewer(
             members,
             mapped_ids,
             name=name,
+            generation=generation,
             roi_records=remapped_rois,
             image_records=image_records,
         )
@@ -1261,13 +1517,13 @@ def update_minflux_zarr_project_viewer(
             staged_project / "viewer",
             known_children={"project", "rois", "images"},
         )
-        replacements: list[tuple[Path, Path]] = []
+        swaps: list[_ViewerSwap] = []
         for member, dataset_id in zip(members, mapped_ids):
             staged_child = temp / "children" / dataset_id
             child_root = zarr.group(
                 store=zarr.DirectoryStore(str(staged_child)), overwrite=True
             )
-            _write_dataset_viewer(child_root, member)
+            _write_dataset_viewer(child_root, member, generation=generation)
             _preserve_unknown_viewer_content(
                 target / "datasets" / dataset_id / "viewer",
                 staged_child / "viewer",
@@ -1276,14 +1532,12 @@ def update_minflux_zarr_project_viewer(
                     "derived", "derived_last",
                 },
             )
-            replacements.append(
-                (staged_child / "viewer", target / "datasets" / dataset_id / "viewer")
-            )
-        replacements.append((staged_project / "viewer", target / "viewer"))
-        _replace_viewer_directories(replacements)
-    finally:
-        if temp.exists():
-            shutil.rmtree(temp)
+            swaps.append(_ViewerSwap(
+                staged_child / "viewer", target / "datasets" / dataset_id / "viewer",
+                member_recorded[dataset_id]))
+        swaps.append(_ViewerSwap(staged_project / "viewer", target / "viewer", root_recorded))
+        staging.seal()
+        _replace_viewer_directories(target, swaps)
     return target
 
 
@@ -1328,12 +1582,16 @@ def write_minflux_zarr_project(
             image_specs=image_specs,
             name=name,
         )
+    # The store this save replaces; anything else at the name later is refused.
+    recorded = pin_directory(target) if overwrite else None
+    if recorded is not None:
+        _refuse_save_over_unresolved(target)
+    generation = uuid.uuid4().hex          # shared by the root and every member
 
-    temp = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=str(target.parent)))
-    backup: Path | None = None
-    try:
+    staging = StagingDirectory(target.parent, f".{target.name}.tmp-")
+    with staging as temp:
         zarr, _Blosc = _zarr_modules()
-        root = zarr.group(store=zarr.DirectoryStore(str(temp)), overwrite=True)
+        root = zarr.group(store=zarr.DirectoryStore(str(temp)))      # not overwrite=True, see _write_store
         root.attrs[FORMAT_ATTR] = PROJECT_FORMAT_ID
         root.attrs[SCHEMA_ATTR] = PROJECT_SCHEMA_VERSION
         root.attrs[CREATED_ATTR] = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1357,7 +1615,7 @@ def write_minflux_zarr_project(
                 break
             dataset_id = f"d{position:06d}"
             child = temp / "datasets" / dataset_id
-            _write_store(ds, child)
+            _write_store(ds, child, generation=generation)
             members.append(SimpleNamespace(
                 name=ds.name, state=dict(ds.state),
                 metadata={"msr_dataset_did": _dataset_did(ds)}))
@@ -1375,31 +1633,21 @@ def write_minflux_zarr_project(
             members,
             dataset_ids,
             name=name,
+            generation=generation,
             roi_records=roi_records,
             image_records=image_records,
         )
         _validate_project(temp)
-        if not overwrite:
-            publish_new_directory(temp, target)
-            return target
-        if target.exists():
-            backup = target.with_name(f".{target.name}.backup-{uuid.uuid4().hex}")
-            os.replace(target, backup)
+        pin = staging.seal()
+        aside = _move_store_aside(target, recorded)
         try:
-            os.replace(temp, target)
+            install_directory(temp, target, pin)
         except Exception:
-            if backup is not None and backup.exists() and not target.exists():
-                os.replace(backup, target)
-                backup = None
+            if aside is not None:
+                _restore_store(*aside, target)
             raise
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup)
-            backup = None
-    finally:
-        if temp.exists():
-            shutil.rmtree(temp)
-        if backup is not None and backup.exists() and target.exists():
-            shutil.rmtree(backup)
+        if aside is not None:
+            _retire_store(*aside, target)
     return target
 
 
@@ -1426,16 +1674,21 @@ def load_minflux_zarr(path: str | Path, prefs: dict | None = None):
     source = Path(path).resolve()
     if not source.exists():
         raise FileNotFoundError(f"File not found: {source}")
-    return _dataset_from_node(_open_root(source), source, prefs)
+    return _read_consistently(source, lambda root: _dataset_from_node(root, source, prefs))
 
 
-def _dataset_from_node(root, source: Path, prefs: dict | None = None):
+def _dataset_from_node(root, source: Path, prefs: dict | None = None,
+                       check: _ReadCheck | None = None):
     """Build one dataset from an already-open store node.
 
     Taking the **node** rather than a path is what lets a project's child
     datasets load out of a sealed ``.zarr.zip``: inside a package there is no
     ``<pkg>/datasets/d000000`` directory to open, only a group in the archive.
+    Every processing group read must belong to the save *check* holds (a
+    project's), or to one save of its own; see _read_consistently.
     """
+    if check is None:
+        check = _ReadCheck()
     zarr, _Blosc = _zarr_modules()
     from minflux_viewer.core.loader_format_readers import load_from_mfx_columns
 
@@ -1496,17 +1749,23 @@ def _dataset_from_node(root, source: Path, prefs: dict | None = None):
         ds.metadata["native_zarr_search_attrs"] = _native_attrs(search_group)
         ds.metadata["native_zarr_search_points_attrs"] = _native_attrs(points_node)
 
-    if "viewer" in root:
+    where = f"{root.path}/viewer" if root.path else "viewer"
+    if "viewer" not in root:
+        if _recovery_copies(root):
+            raise _ReadRaced(f"{where} is missing, but copies of it were kept")
+        check.see(None, where)
+    else:
         viewer = root["viewer"]
-        saved_metadata = _read_payload(viewer, "metadata", {})
+        check.see(_fresh_attrs(viewer).get(GENERATION_ATTR), where)
+        saved_metadata = _read_payload(viewer, "metadata", {}, check)
         if not isinstance(saved_metadata, dict):
             raise MinfluxZarrError("Viewer metadata payload must be a dictionary.")
         ds.metadata.update(saved_metadata)
-        state = _read_payload(viewer, "state", {})
+        state = _read_payload(viewer, "state", {}, check)
         if not isinstance(state, dict):
             raise MinfluxZarrError("Viewer state payload must be a dictionary.")
         ds.state.update(state)
-        info = _read_payload(viewer, "dataset", {})
+        info = _read_payload(viewer, "dataset", {}, check)
         if isinstance(info, dict):
             cal = dict(info.get("calibration") or {})
             if cal.get("z_scaling_factor") is not None:
@@ -1519,18 +1778,19 @@ def _dataset_from_node(root, source: Path, prefs: dict | None = None):
             for key in ("num_channels", "cut1", "cut2", "do_trace", "keep_ch3"):
                 if key in channel:
                     setattr(ds.channel, key, channel[key])
-        for key, value in _read_attr_store(viewer, "derived").items():
+        for key, value in _read_attr_store(viewer, "derived", check).items():
             ds.derived[key] = value
             if np.asarray(value).ndim == 1 and np.asarray(value).size == ds.prop.num_loc:
                 ds.attr[key] = value
                 if key not in ds.prop.attr_names:
                     ds.prop.attr_names.append(key)
-        for key, value in _read_attr_store(viewer, "derived_last").items():
+        for key, value in _read_attr_store(viewer, "derived_last", check).items():
             ds.derived_last[key] = value
-        roi_records = _read_payload(viewer, "rois", [])
+        roi_records = _read_payload(viewer, "rois", [], check)
         if isinstance(roi_records, list) and roi_records:
             ds.metadata["minflux_viewer_roi_records"] = roi_records
-        image_records = _read_payload(viewer, "images", [])
+        image_records = _read_payload(viewer, "images", [], check)
+        check.see(_fresh_attrs(viewer).get(GENERATION_ATTR), where)
         if isinstance(image_records, list) and image_records:
             resolved_images = []
             for record in image_records:
@@ -1580,6 +1840,168 @@ def materialize_image(record: dict) -> Path | None:
         return IMAGE_CACHE.materialize(record)
     except (KeyError, ValueError, OSError, zipfile.BadZipFile):
         return None
+
+
+def _recovery_copies(node) -> list[str]:
+    """Store-relative paths of ``viewer`` backups an interrupted update kept.
+
+    Groups being removed (``.viewer.discard-*``) are never among them.
+    """
+    prefix = f"{node.path}/" if node.path else ""
+    return [prefix + str(name) for name in sorted(node.store.listdir(node.path))
+            if str(name).startswith(_VIEWER_BACKUP_PREFIX)]
+
+
+def _save_label(generation: Any) -> str:
+    return f"save {str(generation)[:12]}" if generation else "a save with no recorded id"
+
+
+def _copy_attrs(store, path: str) -> dict | None:
+    """The attributes of a group in a kept copy, None if none can be read;
+    another program may have put anything there."""
+    try:
+        attrs = json.loads(store[f"{path}/.zattrs"])
+    except (KeyError, OSError, ValueError):
+        return None
+    return attrs if isinstance(attrs, dict) else None
+
+
+def _copy_status(store, path: str) -> str:
+    """Whether the kept ``viewer`` copy at store key *path* looks complete,
+    and which save it holds. A listing cannot show more."""
+    attrs = _copy_attrs(store, path)
+    if attrs is None:
+        return "incomplete: it has no readable group attributes"
+    generation = attrs.get(GENERATION_ATTR)
+    parts = (("project",) if attrs.get(COMPONENT_ATTR) == "minflux_viewer_project"
+             else ("dataset", "metadata", "state", "derived", "derived_last"))
+    missing = []
+    for part in parts:
+        part_attrs = _copy_attrs(store, f"{path}/{part}")
+        if part_attrs is None:
+            missing.append(part)
+            continue
+        if part_attrs.get(GENERATION_ATTR) not in (None, generation):
+            return f"incomplete: its {part} group is from another save"
+    if missing:
+        return "incomplete: it has no " + ", ".join(missing)
+    return f"looks complete, {_save_label(generation)}"
+
+
+def _copies_report(root) -> str:
+    """The kept ``viewer`` copies and the current groups' saves, without
+    promising that any copy restores the store."""
+    nodes = [root]
+    if "datasets" in root:
+        members = root["datasets"]
+        nodes += [members[name] for name in sorted(members.group_keys())]
+    copies, current = [], []
+    for node in nodes:
+        prefix = f"{node.path}/" if node.path else ""
+        if "viewer" in node:
+            generation = _fresh_attrs(node["viewer"]).get(GENERATION_ATTR)
+            current.append(f"{prefix}viewer is from {_save_label(generation)}")
+        copies += [f"{path} ({_copy_status(root.store, path)})"
+                   for path in _recovery_copies(node)]
+    if not copies:
+        return ""
+    return (" Copies of earlier processing state were kept: " + "; ".join(copies)
+            + ". Now " + ", ".join(current or ["no group has processing state"])
+            + ". Only a complete copy from the save the other groups belong to can "
+            "replace the 'viewer' group beside it; check that before relying on it, "
+            "and keep a copy of the store first.")
+
+
+def _refuse_unresolved(root, source: Path) -> None:
+    """Refuse a store an earlier update left a note in (see _record_unresolved),
+    or whose enclosing project holds one."""
+    notes = [(str(name), root.store[str(name)])
+             for name in sorted(root.store.listdir(root.path))
+             if str(name).startswith(_UNRESOLVED_PREFIX)]
+    project = _enclosing_project(source)
+    if project is not None:
+        notes += [(str(note), note.read_bytes())
+                  for note in sorted(project.glob(f"{_UNRESOLVED_PREFIX}*"))]
+    if notes:
+        text = " ".join(f"[{name}] {content.decode('utf-8', 'replace').strip()}"
+                        for name, content in notes)
+        raise MinfluxZarrError(
+            f"An earlier save of '{source.name}' could not be completed or undone, so "
+            f"its processing state may be incomplete or not its own: {text} Once the "
+            "processing state is recovered, remove the note to open the store.")
+
+
+def _folder_marks(source: Path) -> tuple | None:
+    """Identity and modification time of the store directory, of its
+    ``datasets`` directory and of each project member.
+
+    A rename inside a directory changes that directory's modification time,
+    so installing a ``viewer`` group, or moving one back, changes these; a
+    replaced store changes the identity. None if *source* is gone.
+    """
+    marks = []
+    for path in (source, source / "datasets"):
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):     # a package has no datasets
+            if path == source:
+                return None
+            continue
+        marks.append((path.name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+    if os.path.isdir(source / "datasets"):
+        for member in sorted(os.listdir(source / "datasets")):
+            try:
+                info = os.lstat(source / "datasets" / member)
+            except FileNotFoundError:
+                continue
+            marks.append((member, info.st_dev, info.st_ino, info.st_mtime_ns, 0))
+    return tuple(marks)
+
+
+def _read_consistently(source: Path, read):
+    """Return *read*(root) from a read during which the store did not change.
+
+    Another program can install a processing-only update while the store is
+    read, or begin one and roll it back. Every processing group read must
+    belong to one save (see _ReadCheck), and the store directory and its
+    project members must keep their identity and modification time from
+    before the read to after it (see _folder_marks). Otherwise the store is
+    read again after a short wait. A store whose groups still disagree while
+    nothing changes holds parts of different saves and is refused, naming any
+    kept copies, as is a store holding a note from an update that could not
+    be completed or undone.
+    """
+    problem: Exception | None = None
+    changed = False
+    for delay in (*_READ_RETRY_DELAYS, None):
+        before = _folder_marks(source)
+        try:
+            root = _open_root(source)
+            _refuse_unresolved(root, source)
+            result = read(root)
+        except _ReadRaced as exc:
+            problem = exc
+        except (KeyError, OSError, ValueError) as exc:
+            if _folder_marks(source) == before:
+                raise
+            problem = exc
+        else:
+            if _folder_marks(source) == before:
+                return result
+            problem = None
+        changed = _folder_marks(source) != before
+        if delay is not None:
+            time.sleep(delay)
+    if isinstance(problem, _ReadRaced) and not changed:
+        raise MinfluxZarrError(
+            f"'{source.name}' holds processing state from different saves or from an "
+            f"incomplete save ({problem}); an earlier processing-only update may have "
+            f"been interrupted.{_copies_report(_open_root(source))} Raw data are "
+            "unaffected.") from problem
+    raise MinfluxZarrError(
+        f"'{source.name}' changed while it was being read, "
+        f"{len(_READ_RETRY_DELAYS) + 1} times in a row; another program may be "
+        "saving it. Open it again once that save has finished.") from problem
 
 
 def _open_root(source: Path):
@@ -1641,10 +2063,21 @@ def load_minflux_zarr_project(
         raise MinfluxZarrError(
             f"Unsupported MINFLUX Viewer project schema {version!r}; this build supports 1.x."
         )
+    return _read_consistently(
+        source, lambda node: _project_from_root(node, source, prefs, version))
+
+
+def _project_from_root(root, source: Path, prefs: dict | None,
+                       version: str) -> LoadedMinfluxZarrProject:
+    """Read a project whose manifest, members, images and ROIs are one save."""
+    check = _ReadCheck()
     if "viewer" not in root:
+        if _recovery_copies(root):
+            raise _ReadRaced("the project manifest group is missing, but copies of it were kept")
         raise MinfluxZarrError("MINFLUX Viewer project has no viewer manifest.")
     viewer = root["viewer"]
-    manifest = _read_payload(viewer, "project", {})
+    check.see(_fresh_attrs(viewer).get(GENERATION_ATTR), viewer.path)
+    manifest = _read_payload(viewer, "project", {}, check)
     if not isinstance(manifest, dict):
         raise MinfluxZarrError("MINFLUX Viewer project manifest must be a dictionary.")
     member_specs = list(manifest.get("datasets") or [])
@@ -1660,7 +2093,7 @@ def load_minflux_zarr_project(
                 f"Project manifest lists dataset '{dataset_id}', but the store "
                 f"has no such member.")
         child = source / "datasets" / dataset_id
-        ds = _dataset_from_node(root["datasets"][dataset_id], source, prefs)
+        ds = _dataset_from_node(root["datasets"][dataset_id], source, prefs, check)
         saved_name = str(spec.get("name") or ds.name)
         ds.file.name = saved_name
         ds.file.folder = str(child)
@@ -1679,7 +2112,15 @@ def load_minflux_zarr_project(
             ds.state["overlay_order"] = int(spec.get("order", position + 1))
             ds.metadata["overlay_id"] = group_id
 
-    image_records = _read_payload(viewer, "images", [])
+    image_records = _read_payload(viewer, "images", [], check)
+    roi_records = _read_payload(viewer, "rois", [], check)
+    # Every group again, as stored now: a member read early may have been
+    # replaced since by a later save.
+    check.see(_fresh_attrs(viewer).get(GENERATION_ATTR), viewer.path)
+    for spec in member_specs:
+        member = root["datasets"][str(spec.get("id") or "")]
+        check.see(_fresh_attrs(member["viewer"]).get(GENERATION_ATTR)
+                  if "viewer" in member else None, f"{member.path}/viewer")
     images: list[dict] = []
     if isinstance(image_records, list):
         for record in image_records:
@@ -1692,7 +2133,6 @@ def load_minflux_zarr_project(
             if dataset_id in by_id:
                 by_id[dataset_id].metadata.setdefault("minflux_viewer_images", []).append(item)
 
-    roi_records = _read_payload(viewer, "rois", [])
     rois = list(roi_records) if isinstance(roi_records, list) else []
     for record in rois:
         dataset_id = record.get("dataset_id") if isinstance(record, dict) else None

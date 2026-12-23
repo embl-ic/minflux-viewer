@@ -11,14 +11,13 @@ import hashlib
 import json
 import os
 import stat
-import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import __version__
 from .dataset_io import load_dataset, save_dataset, validate_save_options
-from .file_transactions import destination_locks
+from .file_transactions import StagingDirectory, destination_locks, move_staged_directory
 
 if TYPE_CHECKING:
     from .dataset import MinfluxDataset
@@ -174,8 +173,7 @@ def run_batch(paths: Iterable[str | Path], output_dir: str | Path, process: Proc
                     raise ValueError(f"Resume refused: request or output changed: {target}")
                 status = "resumed"
             else:
-                with tempfile.TemporaryDirectory(prefix=".mfv-batch-", dir=root) as scratch:
-                    stage = Path(scratch)
+                with StagingDirectory(root, ".mfv-batch-") as stage:
                     dataset = load_dataset(source, apply_sidecar=apply_sidecar)
                     check()
                     replacement = process(dataset, json.loads(captured), check)
@@ -195,7 +193,7 @@ def run_batch(paths: Iterable[str | Path], output_dir: str | Path, process: Proc
                     check()  # Last cancellation point before committing this item.
                     if target.exists():
                         raise FileExistsError(target)
-                    stage.rename(target)
+                    move_staged_directory(stage, target)
                 status = "written"
         results.append({"source": str(source), "output_dir": str(target), "status": status})
     # No cancellation checkpoint after the last commit: committed output is real.

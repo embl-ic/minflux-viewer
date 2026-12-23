@@ -121,6 +121,31 @@ def test_parameters_are_captured_and_each_item_receives_an_independent_copy(tmp_
     batch(sources, tmp_path / "out", process, operation="params@1", parameters=params)
 
 
+def test_transient_directory_denial_at_commit_is_retried(tmp_path, monkeypatch):
+    """Windows denies the item's directory move while a reader holds a fresh file."""
+    from minflux_viewer.core import file_transactions as ft
+
+    source = _source(tmp_path)
+    real_rename, denied, waits = ft.os.rename, [], []
+
+    def rename(stage, target):
+        if Path(stage).name.startswith(".mfv-batch-") and len(denied) < 2:
+            denied.append(stage)
+            error = PermissionError("directory move denied")
+            error.winerror = 5
+            raise error
+        real_rename(stage, target)
+
+    monkeypatch.setattr(ft, "_RENAME_REFUSES_EXISTING", True)
+    monkeypatch.setattr(ft, "sleep", waits.append)
+    monkeypatch.setattr(ft.os, "rename", rename)
+    result = batch([source], tmp_path / "out", _process, operation="retry@1")
+    assert len(denied) == 2 and len(waits) >= 2     # real denials may add waits
+    assert result[0]["status"] == "written"
+    assert load(Path(result[0]["output_dir"]) / "data.npy").prop.num_loc == 8
+    assert [p.name for p in (tmp_path / "out").iterdir()] == [Path(result[0]["output_dir"]).name]
+
+
 def test_many_sequential_items_do_not_retain_loaded_datasets(tmp_path):
     sources = [_source(tmp_path, str(i)) for i in range(40)]
     refs = []

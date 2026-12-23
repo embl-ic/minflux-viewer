@@ -6,9 +6,10 @@ import ast
 import contextlib
 import io
 import os
-import tempfile
 import tokenize
 from pathlib import Path
+
+from .file_transactions import make_staging_directory, replace_file
 
 SCRIPT_MARKER = "# minflux-viewer: script"
 MACRO_MARKER = "# minflux-viewer: macro"
@@ -75,16 +76,17 @@ def write_script(path: Path, source: str, *, encoding: str = "utf-8") -> str:
     if path.is_symlink():
         path = path.resolve()
     previous_mode = path.stat().st_mode if os.name != "nt" and path.exists() else None
-    # Ordinary open() creation applies the process umask to 0666. mkstemp's
-    # fixed 0600 would make every newly published script owner-only on POSIX.
-    stage = Path(tempfile.mkdtemp(dir=path.parent, prefix=f".{path.name}."))
+    # Ordinary open() creation applies the process umask to 0666, and the folder
+    # has its parent's rights. mkstemp's fixed 0600, or on Windows mkdtemp, would
+    # make every newly published script owner-only.
+    stage = make_staging_directory(path.parent, f".{path.name}.")
     temporary = stage / path.name
     try:
         with temporary.open("xb") as handle:
             handle.write(data)
         if previous_mode is not None:
             temporary.chmod(previous_mode)
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     finally:
         # Best effort, and never TemporaryDirectory: on Python 3.10 its cleanup
         # recurses until RecursionError when removal is denied, whatever
